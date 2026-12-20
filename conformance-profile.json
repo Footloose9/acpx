@@ -1,0 +1,83 @@
+{
+  "schema_version": "agent-conformance-lab.repository-conformance-profile.v1",
+  "repository": {
+    "full_name": "Footloose9/acpx",
+    "default_branch": "main",
+    "visibility": "public",
+    "role": "ACP client and agent-launch compatibility surface",
+    "publication_status": "adapter-ready",
+    "canonicality": "public-research"
+  },
+  "lineage": {
+    "kind": "fork",
+    "upstream_refs": [
+      "https://github.com/openclaw/acpx"
+    ],
+    "local_changes_summary": "Profile added without changing domain behavior; existing repository declarations remain authoritative for domain-specific scope.",
+    "reviewed_commit": "48c1615057ae43893f80868f81cd3ee0445eb0ae"
+  },
+  "license": {
+    "spdx_expression": "MIT",
+    "license_file": "LICENSE",
+    "reuse_status": "declared-unverified",
+    "notes": "This field records only the review performed for this profile; it is not a legal determination."
+  },
+  "boundary": {
+    "public_artifacts": [
+      "source code",
+      "public documentation",
+      "sanitized fixtures and reports where declared"
+    ],
+    "excluded_material": [
+      "credentials",
+      "private prompts",
+      "private conversations",
+      "wallet material",
+      "unrestricted endpoints",
+      "unreviewed raw traces"
+    ],
+    "private_dependency": false,
+    "side_effect_policy": "manual-opt-in"
+  },
+  "interfaces": [
+    {
+      "name": "Agent Client Protocol",
+      "kind": "protocol",
+      "version_or_revision": "repository-defined; pre-1.0",
+      "evidence_status": "observed",
+      "notes": "Protocol-specific behavior is an adapter surface, not the neutral core."
+    },
+    {
+      "name": "acpx CLI",
+      "kind": "cli",
+      "evidence_status": "observed",
+      "notes": "README documents pnpm run check and pnpm run check:docs."
+    }
+  ],
+  "evidence": {
+    "classes": [
+      "observed",
+      "reproduced",
+      "derived",
+      "proposed",
+      "unknown"
+    ],
+    "test_commands": [
+      "pnpm install --frozen-lockfile",
+      "pnpm run check",
+      "pnpm run check:docs"
+    ],
+    "last_reviewed_commit": "48c1615057ae43893f80868f81cd3ee0445eb0ae",
+    "limitations": [
+      "ACP compatibility is scoped to implemented methods and versions.",
+      "Agent profiles are integrations, not a universal model or agent inventory."
+    ]
+  },
+  "governance": {
+    "security_policy": "SECURITY.md",
+    "contributing": "CONTRIBUTING.md",
+    "citation": "CITATION.cff",
+    "codeowners": ".github/CODEOWNERS",
+    "integrity_review": "not-reviewed"
+  }
+}
