@@ -14,7 +14,7 @@
       "https://github.com/openclaw/acpx"
     ],
     "local_changes_summary": "Profile added without changing domain behavior; existing repository declarations remain authoritative for domain-specific scope.",
-    "reviewed_commit": "48c1615057ae43893f80868f81cd3ee0445eb0ae"
+    "reviewed_commit": "92b1f572236a2930fec5525e5d5d13ebedf069fc"
   },
   "license": {
     "spdx_expression": "MIT",
@@ -67,7 +67,7 @@
       "pnpm run check",
       "pnpm run check:docs"
     ],
-    "last_reviewed_commit": "48c1615057ae43893f80868f81cd3ee0445eb0ae",
+    "last_reviewed_commit": "92b1f572236a2930fec5525e5d5d13ebedf069fc",
     "limitations": [
       "ACP compatibility is scoped to implemented methods and versions.",
       "Agent profiles are integrations, not a universal model or agent inventory."
@@ -76,7 +76,7 @@
   "governance": {
     "security_policy": "SECURITY.md",
     "contributing": "CONTRIBUTING.md",
-    "citation": "CITATION.cff",
+    "citation": null,
     "codeowners": ".github/CODEOWNERS",
     "integrity_review": "not-reviewed"
   }
