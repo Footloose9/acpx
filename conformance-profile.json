@@ -10,9 +10,7 @@
   },
   "lineage": {
     "kind": "fork",
-    "upstream_refs": [
-      "https://github.com/openclaw/acpx"
-    ],
+    "upstream_refs": ["https://github.com/openclaw/acpx"],
     "local_changes_summary": "Profile added without changing domain behavior; existing repository declarations remain authoritative for domain-specific scope.",
     "reviewed_commit": "48c1615057ae43893f80868f81cd3ee0445eb0ae"
   },
@@ -55,18 +53,8 @@
     }
   ],
   "evidence": {
-    "classes": [
-      "observed",
-      "reproduced",
-      "derived",
-      "proposed",
-      "unknown"
-    ],
-    "test_commands": [
-      "pnpm install --frozen-lockfile",
-      "pnpm run check",
-      "pnpm run check:docs"
-    ],
+    "classes": ["observed", "reproduced", "derived", "proposed", "unknown"],
+    "test_commands": ["pnpm install --frozen-lockfile", "pnpm run check", "pnpm run check:docs"],
     "last_reviewed_commit": "48c1615057ae43893f80868f81cd3ee0445eb0ae",
     "limitations": [
       "ACP compatibility is scoped to implemented methods and versions.",
