@@ -69,6 +69,6 @@ has been demonstrated.
 
 This record does not authorize a merge, package publication, release workflow,
 Pages deployment, or runtime effect. Qualification evidence remains in
-[Agent Conformance Lab PR #61](https://github.com/Footloose9/agent-conformance-lab/pull/64);
+[Agent Conformance Lab PR #64](https://github.com/Footloose9/agent-conformance-lab/pull/64);
 the portfolio responsibility crosswalk is in
 [Hyperfabric Evolution PR #158](https://github.com/Footloose9/hyperfabric-evolution/pull/158).
