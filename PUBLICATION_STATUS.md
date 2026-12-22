@@ -42,3 +42,33 @@ Any network, device, filesystem, account, or external-state effect must be decla
 - Agent profiles are integrations, not a universal model or agent inventory.
 
 This record does not certify correctness, security, legal validity, interoperability, authority, or production readiness.
+
+
+## Upstream synchronization record
+
+This fork is a contribution and synchronization workspace for
+[openclaw/acpx](https://github.com/openclaw/acpx), not a second canonical
+package identity.
+
+Observed fork state:
+
+- Fork main: `c287d84915b7f0274304518407e171e42f6c56f8`
+- Fork main comparison: four commits ahead and 89 commits behind the observed
+  upstream main at the time of the portfolio census.
+- Staged candidate: `52ecc50e7541ca1a016fdcce30ff6139673fba6d`,
+  tree `0035653ef90918f6c8b53116233c6a9b41703636`.
+- Candidate upstream parent: `489a204f60bfb509df12079ab951cb141cca84a9`.
+
+The candidate inherits upstream commit
+`a8f638a10014787c058e63376a65829e53e6d12e`, which normalizes padded CLI
+model selectors while preserving opaque non-model config values and includes
+regression coverage for idle and active queue owners with a missing stored
+catalog. The historical R029 patch must not be replayed onto this candidate.
+R030 remains preserved historical evidence; no separate current-head failure
+has been demonstrated.
+
+This record does not authorize a merge, package publication, release workflow,
+Pages deployment, or runtime effect. Qualification evidence remains in
+[Agent Conformance Lab PR #61](https://github.com/Footloose9/agent-conformance-lab/pull/61);
+the portfolio responsibility crosswalk is in
+[Hyperfabric Evolution PR #158](https://github.com/Footloose9/hyperfabric-evolution/pull/158).
