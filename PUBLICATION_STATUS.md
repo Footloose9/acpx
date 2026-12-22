@@ -72,3 +72,20 @@ Pages deployment, or runtime effect. Qualification evidence remains in
 [Agent Conformance Lab PR #64](https://github.com/Footloose9/agent-conformance-lab/pull/64);
 the portfolio responsibility crosswalk is in
 [Hyperfabric Evolution PR #158](https://github.com/Footloose9/hyperfabric-evolution/pull/158).
+
+
+## Current upstream revalidation
+
+Observation date: **2026-12-22 UTC**. This is a fresh synchronization observation, not an adoption or release decision.
+
+- Upstream repository: [openclaw/acpx](https://github.com/openclaw/acpx)
+- Observed upstream `main`: `219f35cfa63e2143f6133a2ba78f021376a260f8`
+- Upstream commit: `chore: release acpx 0.27.2 (#1168)`
+- GitHub reports the upstream commit as signature-verified.
+- The release changes the package version from `0.27.1` to `0.27.2` and records fixes for embedded-turn session isolation, tool-call ID preservation, and impossible-date rejection in `sessions prune`.
+- Observed fork `main` remains `033e87506c7f835a5bbad490c679df6210997db1`, a documentation-only synchronization record.
+- The earlier four-ahead/89-behind comparison and staged candidate remain historical observations from the portfolio census. They are not treated as the current relationship after the upstream release.
+- The historical staged candidate `52ecc50e7541ca1a016fdcce30ff6139673fba6d` and its parent `489a204f60bfb509df12079ab951cb141cca84a9` are preserved as evidence only; they are not replayed or promoted.
+- No upstream code, package, dependency, release artifact, credential, runtime behavior, or external state was changed by this revalidation.
+
+**Current disposition:** synchronization awareness is updated; ACPX remains a contribution/synchronization workspace, not a second canonical package. Any future candidate must be re-derived against upstream `219f35cfa63e2143f6133a2ba78f021376a260f8`, then subjected to the existing bounded compatibility and rights review before a merge or publication decision.
