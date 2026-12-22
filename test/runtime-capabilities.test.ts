@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
@@ -6,7 +7,9 @@ import { fileURLToPath } from "node:url";
 import {
   createAcpRuntime,
   createAgentRegistry,
+  forkAgentSession,
   inspectAgentModels,
+  listAgentSessions,
   type AcpRuntimeOptions,
   type AcpRuntimeTurn,
 } from "../src/runtime.js";
@@ -236,6 +239,117 @@ test("public runtime health probes keep filesystem and terminal callbacks disabl
         agentProcessEnv: options.agentProcessEnv,
       });
       await assert.rejects(fs.readFile(inspected), { code: "ENOENT" });
+    },
+  );
+});
+
+test("public agent session helpers list, fork and attach only advertised controls", async () => {
+  await withCapabilityRuntime(
+    { extraArgs: ["--supports-resume-session"] },
+    async ({ runtime, root }) => {
+      const plain = { agentCommand: fixtureCommand(root), cwd: root };
+      const unsupported = { code: "ACP_BACKEND_UNSUPPORTED_CONTROL" };
+      await assert.rejects(listAgentSessions(plain), unsupported);
+      await assert.rejects(
+        forkAgentSession({ ...plain, sessionId: "mock-session-alpha" }),
+        unsupported,
+      );
+
+      const agentCommand = fixtureCommand(root, [
+        "--list-page-size",
+        "1",
+        "--supports-fork-session",
+      ]);
+      assert.deepEqual(await listAgentSessions({ agentCommand, cwd: root }), {
+        sessions: [
+          {
+            sessionId: "mock-session-alpha",
+            cwd: root,
+            title: "Alpha task",
+            updatedAt: "2026-05-21T00:00:00.000Z",
+          },
+        ],
+        nextCursor: "1",
+      });
+      assert.deepEqual(await listAgentSessions({ agentCommand, cwd: root, cursor: "1" }), {
+        sessions: [
+          { sessionId: "mock-session-gamma", cwd: root, updatedAt: "2026-05-19T00:00:00.000Z" },
+        ],
+      });
+
+      const fork = await forkAgentSession({
+        agentCommand,
+        cwd: root,
+        sessionId: "mock-session-alpha",
+      });
+      assert.deepEqual(fork, { sessionId: "mock-session-alpha-fork" });
+      const handle = await runtime.ensureSession({
+        sessionKey: "agent:fixture:fork",
+        agent: "fixture",
+        mode: "persistent",
+        resumeSessionId: fork.sessionId,
+      });
+      assert.equal(handle.backendSessionId, fork.sessionId);
+    },
+  );
+});
+
+test("injected launcher starts and reconnects an agent and runs its approved terminal", async () => {
+  const launches: string[][] = [];
+  await withCapabilityRuntime(
+    {
+      extraArgs: ["--supports-load-session"],
+      launchProcess(command, args, options) {
+        launches.push([...args]);
+        return spawn(command, args, options);
+      },
+    },
+    async ({ runtime, ensure, root, store, options }) => {
+      const handle = await ensure("launcher");
+      assert.ok(launches.some((args) => args.includes(MOCK_AGENT_PATH)));
+      await runtime.shutdown();
+      launches.length = 0;
+      const resumed = createAcpRuntime({ ...options, sessionStore: store });
+      const marker = path.join(root, "terminal-marker");
+      try {
+        await turnText(resumed.startTurn({ ...prompt, handle, text: terminalWritePrompt(marker) }));
+        assert.ok(launches.some((args) => args.includes(MOCK_AGENT_PATH)));
+        assert.ok(launches.some((args) => args.includes(marker)));
+        assert.equal(await fs.readFile(marker, "utf8"), "terminal");
+      } finally {
+        await resumed.shutdown();
+      }
+    },
+  );
+});
+
+test("runtime rejects and retires a launcher child without requested agent pipes", async () => {
+  let child: ChildProcess | undefined;
+  await withCapabilityRuntime(
+    {
+      launchProcess(_command, _args, options) {
+        return (child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+          ...options,
+          stdio: "ignore",
+        }));
+      },
+    },
+    async ({ ensure }) => {
+      try {
+        await assert.rejects(ensure("invalid-stdio"), (error: Error) => {
+          assert.equal(error.name, "AgentSpawnError");
+          assert.ok(error.cause instanceof Error);
+          assert.equal(
+            error.cause.message,
+            "ACP agent must be spawned with piped stdin/stdout/stderr",
+          );
+          return true;
+        });
+        assert.ok(child?.pid);
+        assert.ok(child.signalCode || child.exitCode !== null);
+      } finally {
+        child?.kill("SIGKILL");
+      }
     },
   );
 });

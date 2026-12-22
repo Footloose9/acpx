@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { SetSessionConfigOptionResponse } from "@agentclientprotocol/sdk";
+import type { SetSessionConfigOptionResponse } from "@agentclientprotocol/sdk/unstable";
 import { QueueConnectionError, QueueProtocolError } from "../../errors.js";
 import type {
   AcpClientOptions,
@@ -30,10 +30,12 @@ import {
   type QueueOwnerSetConfigOptionResultMessage,
   type QueueOwnerSetModelResultMessage,
   type QueueOwnerSetModeResultMessage,
+  type QueueOwnerSteerResultMessage,
   type QueueRequest,
   type QueueSetConfigOptionRequest,
   type QueueSetModelRequest,
   type QueueSetModeRequest,
+  type QueueSteerRequest,
   type QueueSubmitRequest,
 } from "./messages.js";
 import { assertQueueRequestSize } from "./request-limit.js";
@@ -177,6 +179,9 @@ function parseQueueOwnerResponseLine(
   }
 
   const message = assertOwnerGeneration(owner, parsedMessage);
+  if (message.type === "error" && message.requestId === "unknown") {
+    return { ...message, requestId };
+  }
   if (message.requestId !== requestId) {
     throw makeMalformedQueueMessageError();
   }
@@ -634,6 +639,7 @@ async function submitSetConfigOptionToQueueOwner(
   value: string,
   timeoutMs?: number,
   assertDispatch?: () => void,
+  normalizeModelSelector?: boolean,
 ): Promise<SetSessionConfigOptionResponse | undefined> {
   const request: QueueSetConfigOptionRequest = {
     type: "set_config_option",
@@ -642,6 +648,7 @@ async function submitSetConfigOptionToQueueOwner(
     configId,
     value,
     timeoutMs,
+    ...(normalizeModelSelector ? { normalizeModelSelector: true } : {}),
   };
   const response = await submitControlToQueueOwner(
     owner,
@@ -813,6 +820,33 @@ export async function tryCancelOnRunningOwner(options: {
   });
 }
 
+export async function trySteerOnRunningOwner(options: {
+  sessionId: string;
+  prompt: PromptInput;
+  verbose?: boolean;
+}): Promise<boolean | undefined> {
+  return await tryControlOnRunningOwner({
+    sessionId: options.sessionId,
+    verbose: options.verbose,
+    requestName: "steer",
+    logPrefix: "[acpx] steered the active turn on owner pid",
+    submit: async (owner) => {
+      const request: QueueSteerRequest = {
+        type: "steer_prompt",
+        requestId: randomUUID(),
+        ownerGeneration: owner.ownerGeneration,
+        prompt: options.prompt,
+      };
+      const response = await submitControlToQueueOwner(
+        owner,
+        request,
+        (message): message is QueueOwnerSteerResultMessage => message.type === "steer_result",
+      );
+      return response?.steered;
+    },
+  });
+}
+
 type OwnerControlResult<T> = {
   value: T;
   persistsControlState: boolean;
@@ -874,6 +908,7 @@ export async function trySetConfigOptionOnRunningOwner(
   timeoutMs: number | undefined,
   verbose: boolean | undefined,
   assertDispatch?: () => void,
+  normalizeModelSelector?: boolean,
 ): Promise<OwnerControlResult<SetSessionConfigOptionResponse> | undefined> {
   return await tryControlOnRunningOwner({
     sessionId,
@@ -883,7 +918,14 @@ export async function trySetConfigOptionOnRunningOwner(
     submit: (owner) =>
       withOwnerControlPersistence(
         owner,
-        submitSetConfigOptionToQueueOwner(owner, configId, value, timeoutMs, assertDispatch),
+        submitSetConfigOptionToQueueOwner(
+          owner,
+          configId,
+          value,
+          timeoutMs,
+          assertDispatch,
+          normalizeModelSelector,
+        ),
       ),
   });
 }

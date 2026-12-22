@@ -1,6 +1,6 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { SetSessionConfigOptionResponse } from "@agentclientprotocol/sdk";
+import type { SetSessionConfigOptionResponse } from "@agentclientprotocol/sdk/unstable";
 import { normalizeAgentCommandInput } from "../acp/client-process.js";
 import { normalizeOutputError } from "../acp/error-normalization.js";
 import { createAgentRegistry, type AcpAgentRegistry } from "../agent-registry.js";
@@ -36,6 +36,7 @@ import {
 } from "./engine/turn.js";
 import type {
   AcpRuntimeCapabilities,
+  AcpRuntimeSteerInput,
   AcpRuntimeEnsureInput,
   AcpRuntimeHandle,
   AcpRuntimeTurn,
@@ -138,6 +139,7 @@ export class SharedAcpRuntime {
       "mcpServers",
       "sessionPermissions",
       "processLifecycle",
+      "launchProcess",
       "onPermissionRequest",
       "onAcpMessage",
       "elicitationModes",
@@ -351,12 +353,22 @@ export class SharedAcpRuntime {
     return runtimeStatusFromRecord(await resolveSessionRecord(sharedRecordId(input.handle)));
   }
 
+  async steerTurn(_input: AcpRuntimeSteerInput): Promise<void> {
+    this.assertOpen();
+    throw new AcpRuntimeError(
+      "ACP_STEERING_UNSUPPORTED",
+      "Shared runtimes do not support steering an active turn.",
+    );
+  }
+
   async getCapabilities(input?: { handle?: AcpRuntimeHandle }): Promise<AcpRuntimeCapabilities> {
     this.assertOpen();
     if (!input?.handle) {
-      return capabilitiesFromRecord(undefined);
+      return capabilitiesFromRecord(undefined, { steering: false });
     }
-    return capabilitiesFromRecord(await readSessionRecord(sharedRecordId(input.handle)));
+    return capabilitiesFromRecord(await readSessionRecord(sharedRecordId(input.handle)), {
+      steering: false,
+    });
   }
 
   /**

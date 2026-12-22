@@ -514,6 +514,40 @@ test("terminal host ceiling preserves the UTF-8 suffix across stdout and stderr"
   }
 });
 
+test("terminal output keeps split UTF-8 intact across wraps and repeated reads", async () => {
+  const manager = createManagerWithOutputCeiling("7");
+  try {
+    const sessionId = "session-1";
+    const { terminalId } = await manager.createTerminal({
+      sessionId,
+      command: process.execPath,
+      args: ["-e", "setInterval(() => {}, 1000)"],
+    });
+    const { stdout, stderr } = getManagedStdio(manager, terminalId);
+    const read = () => manager.terminalOutput({ sessionId, terminalId });
+    const initial = Buffer.from("abcde");
+    stdout.emit("data", initial);
+    initial.fill(0);
+    assert.equal((await read()).output, "abcde");
+
+    const emoji = Buffer.from("🙂");
+    stdout.emit("data", emoji.subarray(0, 2));
+    assert.equal((await read()).truncated, false);
+    stderr.emit("data", emoji.subarray(2));
+    const wrapped = await read();
+    assert.equal(wrapped.output, "cde🙂");
+    assert.equal(wrapped.truncated, true);
+    assert.deepEqual(await read(), wrapped);
+
+    stderr.emit("data", Buffer.from("12345"));
+    assert.equal((await read()).output, "12345");
+    stdout.emit("data", Buffer.from("abcdefghij"));
+    assert.equal((await read()).output, "defghij");
+  } finally {
+    await manager.shutdown();
+  }
+});
+
 const terminalUtf8Cases: Array<{
   name: string;
   limit: number;
@@ -692,6 +726,75 @@ test("terminal manager runs a no-arg shell command line from command", async (t)
       terminalId: created.terminalId,
     });
     assert.match(outputResult.output, /^\s*3\b/);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("terminal manager falls back to shell when a no-arg command exceeds NAME_MAX (ENAMETOOLONG)", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX shell assertion");
+    return;
+  }
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "acpx-terminal-test-"));
+  try {
+    const manager = new TerminalManager({
+      cwd: tmp,
+      permissionMode: "approve-all",
+    });
+
+    // >255 bytes with no '/' causes direct spawn to fail with ENAMETOOLONG on macOS/Linux.
+    const padding = "x".repeat(320);
+    const created = await manager.createTerminal({
+      sessionId: "session-1",
+      command: `printf '%s' 'long_ok_${padding}' | head -c 7`,
+    });
+
+    const waitResult = await manager.waitForTerminalExit({
+      sessionId: "session-1",
+      terminalId: created.terminalId,
+    });
+    assert.equal(waitResult.exitCode, 0);
+
+    const outputResult = await manager.terminalOutput({
+      sessionId: "session-1",
+      terminalId: created.terminalId,
+    });
+    assert.equal(outputResult.output, "long_ok");
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("terminal manager falls back to shell when a no-arg command hits a regular file prefix (ENOTDIR)", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX shell assertion");
+    return;
+  }
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "acpx-terminal-test-"));
+  try {
+    await fs.writeFile(path.join(tmp, "dummyfile"), "x", "utf8");
+    const manager = new TerminalManager({
+      cwd: tmp,
+      permissionMode: "approve-all",
+    });
+
+    const created = await manager.createTerminal({
+      sessionId: "session-1",
+      command: "dummyfile/sub 2>/dev/null || printf 'enotdir_ok'",
+    });
+
+    const waitResult = await manager.waitForTerminalExit({
+      sessionId: "session-1",
+      terminalId: created.terminalId,
+    });
+    assert.equal(waitResult.exitCode, 0);
+
+    const outputResult = await manager.terminalOutput({
+      sessionId: "session-1",
+      terminalId: created.terminalId,
+    });
+    assert.equal(outputResult.output, "enotdir_ok");
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
@@ -1033,6 +1136,8 @@ test(
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "acpx-terminal-test-"));
     try {
       const manager = new TerminalManager({ cwd: tmp, permissionMode: "approve-all" });
+      const fileCwd = path.join(tmp, "cwd-file");
+      await fs.writeFile(fileCwd, "not a directory\n");
       const cases = [
         {
           request: { command: "acpx-missing-terminal-tool", args: ["--version"] },
@@ -1047,13 +1152,18 @@ test(
           request: { command: process.execPath, args: ["-e", ""], cwd: path.join(tmp, "gone") },
           message: /^Working directory is unavailable: .*gone\. spawn /,
         },
+        {
+          request: { command: process.execPath, args: ["-e", ""], cwd: fileCwd },
+          message: /^Working directory is unavailable: .*cwd-file\. spawn ENOTDIR$/,
+          code: "ENOTDIR",
+        },
       ];
-      for (const { request, message } of cases) {
+      for (const { request, message, code = "ENOENT" } of cases) {
         await assert.rejects(
           manager.createTerminal({ sessionId: "session-1", ...request }),
           (error) =>
             error instanceof Error &&
-            (error as NodeJS.ErrnoException).code === "ENOENT" &&
+            (error as NodeJS.ErrnoException).code === code &&
             message.test(error.message),
         );
       }
@@ -1616,6 +1726,73 @@ test(
       await running;
       await manager.shutdown();
       await Promise.all(closed);
+      await fs.rm(cwd, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "shutdown is bounded when a launcher reports a terminal spawn late",
+  { skip: process.platform === "win32", timeout: 30_000 },
+  async () => {
+    const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "acpx-terminal-late-launch-"));
+    let child: ChildProcess | undefined;
+    let release = () => {};
+    let launched = () => {};
+    const launch = new Promise<void>((resolve) => {
+      launched = resolve;
+    });
+    const manager = new TerminalManager(
+      { cwd, permissionMode: "approve-all" },
+      (command, args, options) => {
+        const proc = childProcess.spawn(command, args, options);
+        child = proc;
+        const { pid, stdout, stderr } = proc;
+        const emit = proc.emit.bind(proc);
+        const held: Array<[string | symbol, unknown[]]> = [];
+        let holding = true;
+        release = () => {
+          holding = false;
+          Object.assign(proc, { pid, stdout, stderr });
+          for (const [event, rest] of held) {
+            emit(event, ...rest);
+          }
+        };
+        Object.assign(proc, {
+          pid: undefined,
+          stdout: null,
+          stderr: null,
+          emit: (event: string | symbol, ...rest: unknown[]) => {
+            if (holding && (event === "spawn" || event === "exit" || event === "close")) {
+              held.push([event, rest]);
+              return true;
+            }
+            return emit(event, ...rest);
+          },
+        });
+        launched();
+        return proc;
+      },
+    );
+    try {
+      const creating = manager.createTerminal({
+        sessionId: "synthetic",
+        command: process.execPath,
+        args: ["-e", "setInterval(() => {}, 1000)"],
+      });
+      await launch;
+      await manager.shutdown();
+      release();
+      await assert.rejects(creating, /shutdown finished before this terminal started/u);
+      const pid = child?.pid;
+      assert.ok(pid);
+      const deadline = Date.now() + 5_000;
+      while (isPidAlive(pid)) {
+        assert.ok(Date.now() < deadline, "late terminal child survived shutdown");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    } finally {
+      child?.kill("SIGKILL");
       await fs.rm(cwd, { recursive: true, force: true });
     }
   },

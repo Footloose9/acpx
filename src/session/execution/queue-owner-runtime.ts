@@ -96,6 +96,7 @@ function createQueueOwnerSharedClient(
     mcpServers: options.mcpServers,
     permissionMode: options.permissionMode,
     nonInteractivePermissions: options.nonInteractivePermissions,
+    ...options.agentProcessEnvironment,
     authCredentials: options.authCredentials,
     authPolicy: options.authPolicy,
     fs: options.fs,
@@ -503,6 +504,8 @@ async function runQueueOwnerRuntime(
           await applyPendingCancel();
           return true;
         },
+        steerPrompt: async (prompt, requestId) =>
+          await turnController.requestSteer(prompt, requestId),
         closeSession: async (timeoutMs?: number) => await closeActiveBackendSession(timeoutMs),
         setSessionMode: async (modeId: string, timeoutMs?: number) => {
           await controls.run(
@@ -516,9 +519,15 @@ async function runQueueOwnerRuntime(
             timeoutMs,
             { key: "model" },
           ),
-        setSessionConfigOption: async (configId: string, value: string, timeoutMs?: number) => {
+        setSessionConfigOption: async (
+          configId: string,
+          value: string,
+          timeoutMs?: number,
+          normalizeModelSelector?: boolean,
+        ) => {
           return await controls.run(
-            (context, deadline) => context.setSessionConfigOption(configId, value, deadline),
+            (context, deadline) =>
+              context.setSessionConfigOption(configId, value, deadline, normalizeModelSelector),
             timeoutMs,
             { key: configId },
           );
@@ -566,6 +575,7 @@ async function runQueueOwnerRuntime(
             verbose: options.verbose,
             mcpServers: options.mcpServers,
             nonInteractivePermissions: options.nonInteractivePermissions,
+            agentProcessEnvironment: options.agentProcessEnvironment,
             authCredentials: options.authCredentials,
             authPolicy: options.authPolicy,
             suppressSdkConsoleErrors: options.suppressSdkConsoleErrors,

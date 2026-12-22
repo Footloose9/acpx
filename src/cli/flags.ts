@@ -21,7 +21,11 @@ import {
   type OutputPolicy,
   type PermissionMode,
 } from "../types.js";
-import type { ResolvedAcpxConfig } from "./config.js";
+import {
+  assertSessionEnvironmentIsolated,
+  type AgentEnvConfig,
+  type ResolvedAcpxConfig,
+} from "./config.js";
 import { toTimerMilliseconds } from "./timer-duration.js";
 
 export type PermissionFlags = {
@@ -57,6 +61,7 @@ export type GlobalFlags = PermissionFlags & {
 
 export type PromptFlags = {
   session?: string;
+  expectRecord?: string;
   wait?: boolean;
   file?: string;
 };
@@ -196,6 +201,22 @@ export function parseNonEmptyValue(label: string, value: string): string {
   return trimmed;
 }
 
+/**
+ * Rejects a blank argument but keeps the text exactly as given.
+ *
+ * Non-model session config values are opaque identifiers: an adapter can
+ * advertise a value whose surrounding whitespace is part of the ID, and
+ * docs/session-control.md promises to send them unchanged. Model values are
+ * still normalized, but that happens against the connected catalog in
+ * AcpClient, not here.
+ */
+export function parseNonBlankValue(label: string, value: string): string {
+  if (value.trim().length === 0) {
+    throw new InvalidArgumentError(`${label} must not be empty`);
+  }
+  return value;
+}
+
 export function parseSessionConfigOptionAssignment(value: string): SessionConfigOptionAssignment {
   const separator = value.indexOf("=");
   if (separator <= 0 || separator === value.length - 1) {
@@ -239,12 +260,33 @@ export function parseDaysOlderThan(value: string): number {
 
 export function parsePruneBeforeDate(value: string): Date {
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
+  if (Number.isNaN(date.getTime()) || !hasValidCalendarDate(value, date)) {
     throw new InvalidArgumentError(
       `--before must be a valid date (e.g. 2026-01-01 or 2026-01-01T00:00:00Z)`,
     );
   }
   return date;
+}
+
+function hasValidCalendarDate(value: string, date: Date): boolean {
+  // Date can silently carry days 29–31 into the next month. Let the same parser
+  // identify the day field in ISO, local and named dates without guessing a format.
+  const dayMs = 24 * 60 * 60 * 1000;
+  for (const match of value.matchAll(/(?<!\d)0*(?:29|30|31)(?!\d)/g)) {
+    const day = Number(match[0]);
+    // Preserve padding so the parser still treats 2026-02-030 as local time.
+    const replacement = "15".padStart(match[0].length, "0");
+    const middle = new Date(
+      value.slice(0, match.index) + replacement + value.slice(match.index + match[0].length),
+    );
+    // Changing minutes or a year won't shift the instant by this many days.
+    // Round across DST and use mid-month so an offset cannot change the month.
+    if (Math.round((date.getTime() - middle.getTime()) / dayMs) === day - 15) {
+      middle.setUTCMonth(middle.getUTCMonth() + 1, 0);
+      return day <= middle.getUTCDate();
+    }
+  }
+  return true;
 }
 
 export function parseAllowedTools(value: string): string[] {
@@ -456,7 +498,15 @@ export function resolveSessionsListFlags(
 }
 
 export function addPromptInputOption(command: Command): Command {
-  return command.option("-f, --file <path>", "Read prompt text from file path (use - for stdin)");
+  return command.option(
+    "-f, --file <path>",
+    "Read prompt text from file path (use - for stdin)",
+    (value: string) => {
+      // Validate only: paths may legitimately start or end with spaces.
+      parseNonEmptyValue("Prompt file", value);
+      return value;
+    },
+  );
 }
 
 export function addExecConfigOption(
@@ -601,6 +651,7 @@ export function resolveAgentInvocation(
   agentName: string;
   agentCommand: string;
   agentArgv?: string[];
+  agentEnv?: AgentEnvConfig;
   cwd: string;
 } {
   const override = resolveAgentOverride(globalFlags.agent);
@@ -618,25 +669,51 @@ export function resolveAgentInvocation(
   };
 }
 
+/**
+ * Resolve an agent for a command that starts or joins a persistent session.
+ * Rejects a named agent that shares its session command with another agent
+ * when either one sets its own environment. One-shot commands use
+ * `resolveAgentInvocation` directly.
+ */
+export function resolveSessionAgentInvocation(
+  explicitAgentName: string | undefined,
+  globalFlags: GlobalFlags,
+  config: ResolvedAcpxConfig,
+): ReturnType<typeof resolveAgentInvocation> {
+  const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
+  // An --agent override is a raw command: it matches no configured name, but it
+  // can still share a session with a configured agent that uses that command.
+  const name =
+    resolveAgentOverride(globalFlags.agent) === undefined
+      ? (configuredAgentName(agent.agentName, config) ?? resolveCanonicalAgentName(agent.agentName))
+      : `--agent ${agent.agentCommand}`;
+  assertSessionEnvironmentIsolated(config.agents, name, agent.agentCommand);
+  return agent;
+}
+
+/** The `agents` config key an agent name resolves to, if any. */
+function configuredAgentName(agentName: string, config: ResolvedAcpxConfig): string | undefined {
+  return [normalizeAgentName(agentName), resolveCanonicalAgentName(agentName)].find((name) =>
+    Object.hasOwn(config.agents, name),
+  );
+}
+
 function resolveInvocationCommand(
   agentName: string,
   override: string | undefined,
   config: ResolvedAcpxConfig,
-): { agentCommand: string; agentArgv?: string[] } {
+): { agentCommand: string; agentArgv?: string[]; agentEnv?: AgentEnvConfig } {
   if (override !== undefined) {
     return { agentCommand: override };
   }
-  const normalizedAgentName = normalizeAgentName(agentName);
-  const canonicalAgentName = resolveCanonicalAgentName(agentName);
-  const configuredAgent = Object.hasOwn(config.agents, normalizedAgentName)
-    ? config.agents[normalizedAgentName]
-    : Object.hasOwn(config.agents, canonicalAgentName)
-      ? config.agents[canonicalAgentName]
-      : undefined;
+  const configuredName = configuredAgentName(agentName, config);
+  const configuredAgent = configuredName === undefined ? undefined : config.agents[configuredName];
   if (configuredAgent) {
+    const { command, argv, ...agentEnv } = configuredAgent;
     return {
-      agentCommand: configuredAgent.command,
-      ...(configuredAgent.argv ? { agentArgv: [...configuredAgent.argv] } : {}),
+      agentCommand: command,
+      ...(argv ? { agentArgv: [...argv] } : {}),
+      ...(Object.keys(agentEnv).length > 0 ? { agentEnv } : {}),
     };
   }
   const agentArgv = resolveAgentArgv(agentName);

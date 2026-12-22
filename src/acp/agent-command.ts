@@ -1,3 +1,4 @@
+import type { AgentCapabilities } from "@agentclientprotocol/sdk/unstable";
 import { CopilotAcpUnsupportedError } from "../errors.js";
 import { readWindowsEnvValue, resolveWindowsExecutablePath } from "../spawn-command-options.js";
 import { type AcpClientOptions } from "../types.js";
@@ -267,14 +268,14 @@ export async function ensureCopilotAcpSupport(
 
 export function buildClaudeCodeOptionsMeta(
   options: AcpClientOptions["sessionOptions"],
-  isolateUserSettings = false,
+  claudeAcp = false,
 ): Record<string, unknown> | undefined {
   const claudeCodeOptions: Record<string, unknown> = {};
-  if (isolateUserSettings) {
+  if (claudeAcp) {
     claudeCodeOptions.settingSources = resolveClaudeCodeSettingSources();
   }
   if (options) {
-    assignClaudeCodeOptions(claudeCodeOptions, options);
+    assignClaudeCodeOptions(claudeCodeOptions, options, claudeAcp);
   }
 
   const meta: Record<string, unknown> = {};
@@ -301,12 +302,20 @@ export function resolveClaudeCodeSettingSources(env: NodeJS.ProcessEnv = process
 function assignClaudeCodeOptions(
   target: Record<string, unknown>,
   options: NonNullable<AcpClientOptions["sessionOptions"]>,
+  claudeAcp: boolean,
 ): void {
-  if (typeof options.model === "string" && options.model.trim().length > 0) {
+  if (
+    typeof options.model === "string" &&
+    options.model.trim().length > 0 &&
+    (!claudeAcp || options.model.trim() !== "default")
+  ) {
     target.model = options.model;
   }
   if (Array.isArray(options.allowedTools)) {
     target.allowedTools = [...options.allowedTools];
+  }
+  if (Array.isArray(options.disallowedTools)) {
+    target.disallowedTools = [...options.disallowedTools];
   }
   if (typeof options.maxTurns === "number") {
     target.maxTurns = options.maxTurns;
@@ -335,6 +344,40 @@ function isAppendSystemPrompt(
     typeof value.append === "string" &&
     value.append.length > 0
   );
+}
+
+/** Antigravity advertises its own append-only system prompt slot at initialize. */
+export function advertisesAntigravitySystemPromptAppend(
+  capabilityMeta: Record<string, unknown> | null | undefined,
+): boolean {
+  const antigravity = capabilityMeta?.antigravity as
+    | { systemPrompt?: { append?: unknown } | null }
+    | null
+    | undefined;
+  return antigravity?.systemPrompt?.append === true;
+}
+
+export function acceptsMcpTransport(
+  agentCapabilities: AgentCapabilities | null | undefined,
+  type: keyof NonNullable<AgentCapabilities["mcpCapabilities"]>,
+): boolean {
+  const { mcpCapabilities, _meta }: AgentCapabilities = agentCapabilities ?? {};
+  const advertised = mcpCapabilities?.[type];
+  if (advertised !== undefined || type !== "http") {
+    return advertised === true;
+  }
+  const antigravity = _meta?.antigravity;
+  return typeof antigravity === "object" && antigravity !== null;
+}
+
+export function withAntigravitySystemPrompt(
+  meta: Record<string, unknown> | undefined,
+  systemPrompt: NonNullable<AcpClientOptions["sessionOptions"]>["systemPrompt"] | undefined,
+): Record<string, unknown> | undefined {
+  if (!isAppendSystemPrompt(systemPrompt)) {
+    return meta;
+  }
+  return { ...meta, antigravity: { systemPrompt: { append: systemPrompt.append } } };
 }
 
 export function resolveClaudeCodeExecutable(

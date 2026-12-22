@@ -7,13 +7,14 @@ import type {
   ToolCallLocation,
   ToolCallStatus,
   ToolCallUpdate,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import {
   extractSessionUpdateNotification,
   parseJsonRpcErrorMessage,
   parsePromptStopReason,
   parsePermissionNotice,
 } from "../../acp/jsonrpc.js";
+import { compactionSummaryText } from "../../prompt-content.js";
 import type {
   AcpJsonRpcMessage,
   OutputErrorAcpPayload,
@@ -309,10 +310,14 @@ function renderAuthRequiredHint(params: RenderableOutputError): string {
 }
 
 export function getTextErrorRemediationHints(params: RenderableOutputError): string[] {
-  const lowerMessage = (preferredAcpErrorDetails(params.acp?.data) ?? params.message).toLowerCase();
+  const lowerMessage = renderedErrorMessage(params).toLowerCase();
 
   if (params.detailCode === "AUTH_REQUIRED") {
     return [renderAuthRequiredHint(params)];
+  }
+
+  if (params.detailCode === "SESSION_CONFIG_OPTION_REPLAY_FAILED") {
+    return [CONFIG_REPLAY_HINT, ...textErrorRuleHints(params, lowerMessage)];
   }
 
   if (params.code === "TIMEOUT") {
@@ -325,8 +330,15 @@ export function getTextErrorRemediationHints(params: RenderableOutputError): str
     return noSessionHints(lowerMessage);
   }
 
+  return textErrorRuleHints(params, lowerMessage);
+}
+
+function textErrorRuleHints(params: RenderableOutputError, lowerMessage: string): string[] {
   return matchingTextErrorRule(params, lowerMessage)?.hints ?? [];
 }
+
+const CONFIG_REPLAY_HINT =
+  "hint: if the agent no longer accepts the saved value, replace it with `acpx <agent> [-s <name>] set <key> <value>` using an advertised value; no command clears one saved selection, so start a fresh session with `acpx <agent> sessions new [--name <name>]` to drop it.";
 
 type TextErrorHintRule = {
   matches: (params: RenderableOutputError, lowerMessage: string) => boolean;
@@ -862,6 +874,8 @@ class TextOutputFormatter implements OutputFormatter {
   private readonly useColor: boolean;
   private readonly suppressReads: boolean;
   private readonly toolStates = new Map<string, ToolRenderState>();
+  /** Compaction whose header or summary was the last thing written, if any. */
+  private openCompactionId: string | undefined;
   private thoughtBuffer = "";
   private wroteAny = false;
   private atLineStart = true;
@@ -926,21 +940,18 @@ class TextOutputFormatter implements OutputFormatter {
   private renderSessionUpdateBody(update: SessionNotification["update"]): void {
     switch (update.sessionUpdate) {
       case "agent_message_chunk": {
-        if (update.content.type === "text") {
-          this.write(update.content.text);
-        }
+        this.renderAgentMessageChunk(update.content);
+        return;
+      }
+      case "compaction_summary_chunk": {
+        this.renderCompactionSummaryChunk(update);
         return;
       }
       case "agent_thought_chunk": {
-        if (update.content.type === "text") {
-          this.thoughtBuffer += update.content.text;
-        }
+        this.renderThoughtContent(update.content);
         return;
       }
-      case "tool_call": {
-        this.renderToolUpdate(update);
-        return;
-      }
+      case "tool_call":
       case "tool_call_update": {
         this.renderToolUpdate(update);
         return;
@@ -949,9 +960,62 @@ class TextOutputFormatter implements OutputFormatter {
         this.renderPlanUpdate(update.entries);
         return;
       }
+      case "compaction_update": {
+        this.renderCompactionUpdate(update);
+        return;
+      }
       default:
         return;
     }
+  }
+
+  private renderAgentMessageChunk(content: { type: string; text?: string }): void {
+    // Assistant text after compaction output starts its own section.
+    if (this.openCompactionId !== undefined) {
+      this.beginSection();
+    }
+    this.renderTextContent(content);
+  }
+
+  private renderTextContent(content: { type: string; text?: string }): void {
+    if (content.type === "text" && content.text !== undefined) {
+      this.write(content.text);
+    }
+  }
+
+  private renderThoughtContent(content: { type: string; text?: string }): void {
+    if (content.type === "text" && content.text !== undefined) {
+      this.thoughtBuffer += content.text;
+    }
+  }
+
+  private renderCompactionUpdate(
+    update: Extract<SessionNotification["update"], { sessionUpdate: "compaction_update" }>,
+  ): void {
+    this.beginSection();
+    const error = update.error?.trim();
+    this.writeLine(`${this.bold("[compaction]")} ${update.status}${error ? `: ${error}` : ""}`);
+    const summary = compactionSummaryText(update.summary ?? []);
+    if (summary) {
+      // Later chunks of this compaction append to the summary; the next
+      // section boundary ends the line.
+      this.write(summary);
+    }
+    this.openCompactionId = update.compactionId;
+  }
+
+  private renderCompactionSummaryChunk(
+    update: Extract<SessionNotification["update"], { sessionUpdate: "compaction_summary_chunk" }>,
+  ): void {
+    // Contiguous chunks of one compaction continue its section; anything else
+    // in between (assistant text, tools, another compaction) starts a new one.
+    if (this.openCompactionId !== update.compactionId) {
+      this.beginSection();
+      // Chunks carry no status; do not invent one.
+      this.writeLine(`${this.bold("[compaction]")} summary`);
+      this.openCompactionId = update.compactionId;
+    }
+    this.renderTextContent(update.content);
   }
 
   private renderPlanUpdate(
@@ -973,7 +1037,7 @@ class TextOutputFormatter implements OutputFormatter {
   onError(params: RenderableOutputError): void {
     this.flushThoughtBuffer();
     this.beginSection();
-    const message = preferredAcpErrorDetails(params.acp?.data) ?? params.message;
+    const message = renderedErrorMessage(params);
     this.writeLine(this.formatAnsi(`[error] ${params.code}: ${message}`, "31"));
     for (const hint of getTextErrorRemediationHints(params)) {
       this.writeLine(this.dim(hint));
@@ -1019,6 +1083,7 @@ class TextOutputFormatter implements OutputFormatter {
   }
 
   private beginSection(): void {
+    this.openCompactionId = undefined;
     if (!this.atLineStart) {
       this.write("\n");
     }
@@ -1236,7 +1301,7 @@ class QuietOutputFormatter implements OutputFormatter {
   }): void {
     this.flush();
     const qualifier = params.detailCode ? `${params.code} ${params.detailCode}` : params.code;
-    const message = preferredAcpErrorDetails(params.acp?.data) ?? params.message;
+    const message = renderedErrorMessage(params);
     this.stderr.write(`[acpx] error: ${qualifier} ${message.replace(/\r\n?|\n/g, " ")}\n`);
   }
 
@@ -1342,6 +1407,15 @@ class QuietOutputFormatter implements OutputFormatter {
   }
 }
 
+function renderedErrorMessage(
+  params: Pick<RenderableOutputError, "message" | "acp" | "detailCode">,
+): string {
+  if (params.detailCode === "SESSION_CONFIG_OPTION_REPLAY_FAILED") {
+    return params.message;
+  }
+  return preferredAcpErrorDetails(params.acp?.data) ?? params.message;
+}
+
 function preferredAcpErrorDetails(data: unknown): string | undefined {
   const record = asRecord(data);
   for (const value of [record?.details, record?.message]) {
@@ -1369,8 +1443,7 @@ export function createOutputFormatter(
       return new QuietOutputFormatter(stdout, stderr);
     default: {
       const exhaustive: never = format;
-      void exhaustive;
-      throw new Error("Unsupported output format");
+      throw new Error("Unsupported output format", { cause: exhaustive });
     }
   }
 }

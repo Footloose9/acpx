@@ -1,10 +1,18 @@
-import { normalizeAgentCommandInput } from "../../acp/client-process.js";
+import { normalizeAgentCommandInput, resolveAgentSessionCwd } from "../../acp/client-process.js";
 import { AcpClient } from "../../acp/client.js";
 import { DEFAULT_AGENT_NAME } from "../../agent-registry.js";
 import { TimeoutError } from "../../async-control.js";
-import type { AcpRuntimeOptions, AcpRuntimeSessionModels } from "./contract.js";
+import type {
+  AcpRuntimeDoctorReport,
+  AcpRuntimeOptions,
+  AcpRuntimeSessionModels,
+} from "./contract.js";
+import { AcpRuntimeError } from "./errors.js";
 
-export type RuntimeHealthReport = {
+export type RuntimeHealthReport = Pick<
+  AcpRuntimeDoctorReport,
+  "agentInfo" | "agentCapabilities"
+> & {
   ok: boolean;
   message: string;
   details?: string[];
@@ -14,7 +22,7 @@ export type ProbeRuntimeDeps = {
   clientFactory?: (options: ConstructorParameters<typeof AcpClient>[0]) => AcpClient;
 };
 
-export type InspectAgentModelsOptions = {
+export type InspectAgentModelsOptions = Pick<AcpRuntimeOptions, "launchProcess"> & {
   agentCommand: string[];
   cwd: string;
   signal?: AbortSignal;
@@ -28,6 +36,29 @@ export type InspectAgentModelsOptions = {
   agentProcessEnvBlock?: readonly string[];
 };
 
+export type ListAgentSessionsOptions = InspectAgentModelsOptions & {
+  /** Opaque cursor from a previous page's `nextCursor`. */
+  cursor?: string;
+};
+
+export type ForkAgentSessionOptions = InspectAgentModelsOptions & {
+  /** Native ACP session to fork. */
+  sessionId: string;
+};
+
+export type AcpAgentSessionInfo = {
+  sessionId: string;
+  cwd: string;
+  title?: string;
+  updatedAt?: string;
+  additionalDirectories?: string[];
+};
+
+export type AcpAgentSessionPage = {
+  sessions: AcpAgentSessionInfo[];
+  nextCursor?: string;
+};
+
 /**
  * Inspect session model metadata without a runtime store or prompt. The agent
  * may create native session history; only its owned transport is closed.
@@ -35,10 +66,81 @@ export type InspectAgentModelsOptions = {
 export async function inspectAgentModels(
   options: InspectAgentModelsOptions,
 ): Promise<AcpRuntimeSessionModels | undefined> {
+  return await withInspectionClient(options, async (client) => {
+    const { models } = await client.createSession();
+    return models
+      ? {
+          currentModelId: models.currentModelId,
+          availableModelIds: models.availableModels.map((model) => model.modelId),
+          availableModels: models.availableModels,
+        }
+      : undefined;
+  });
+}
+
+/**
+ * List one page of the agent's own native sessions for `cwd` with `session/list`,
+ * without a runtime store. Rejects with `ACP_BACKEND_UNSUPPORTED_CONTROL` before
+ * any request when the agent does not advertise `sessionCapabilities.list`.
+ */
+export async function listAgentSessions(
+  options: ListAgentSessionsOptions,
+): Promise<AcpAgentSessionPage> {
+  return await withInspectionClient(options, async (client) => {
+    assertSessionControl(client.supportsListSessions(), "session/list");
+    const { agentCommand } = normalizeAgentCommandInput(options.agentCommand);
+    const response = await client.listSessions({
+      cwd: await resolveAgentSessionCwd(options.cwd, agentCommand),
+      ...(options.cursor ? { cursor: options.cursor } : {}),
+    });
+    return {
+      sessions: response.sessions.map((session) => ({
+        sessionId: session.sessionId,
+        cwd: session.cwd,
+        ...(session.title ? { title: session.title } : {}),
+        ...(session.updatedAt ? { updatedAt: session.updatedAt } : {}),
+        ...(session.additionalDirectories?.length
+          ? { additionalDirectories: session.additionalDirectories }
+          : {}),
+      })),
+      ...(response.nextCursor ? { nextCursor: response.nextCursor } : {}),
+    };
+  });
+}
+
+/**
+ * Fork a native session with `session/fork` and return the new session id. Attach
+ * the fork with `ensureSession({ resumeSessionId })`. Rejects with
+ * `ACP_BACKEND_UNSUPPORTED_CONTROL` before any request when the agent does not
+ * advertise `sessionCapabilities.fork`.
+ */
+export async function forkAgentSession(
+  options: ForkAgentSessionOptions,
+): Promise<{ sessionId: string }> {
+  return await withInspectionClient(options, async (client) => {
+    assertSessionControl(client.supportsForkSession(), "session/fork");
+    const { sessionId } = await client.forkSession(options.sessionId);
+    return { sessionId };
+  });
+}
+
+function assertSessionControl(supported: boolean, method: string): void {
+  if (!supported) {
+    throw new AcpRuntimeError(
+      "ACP_BACKEND_UNSUPPORTED_CONTROL",
+      `Agent does not advertise ${method}.`,
+    );
+  }
+}
+
+async function withInspectionClient<T>(
+  options: InspectAgentModelsOptions,
+  run: (client: AcpClient) => Promise<T>,
+): Promise<T> {
   options.signal?.throwIfAborted();
   const timeoutMs = options.timeoutMs ?? 120_000;
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
-    throw new RangeError("Model inspection timeoutMs must be positive and at most 2147483647");
+    throw new RangeError("Agent inspection timeoutMs must be positive and at most 2147483647");
   }
   const deadline = new AbortController();
   const signal = options.signal
@@ -47,6 +149,7 @@ export async function inspectAgentModels(
   const assertActive = () => signal.throwIfAborted();
   const client = new AcpClient({
     ...normalizeAgentCommandInput(options.agentCommand),
+    launchProcess: options.launchProcess,
     cwd: options.cwd,
     agentProcessEnv: options.agentProcessEnv,
     agentProcessEnvAllow: options.agentProcessEnvAllow,
@@ -70,15 +173,9 @@ export async function inspectAgentModels(
     assertActive();
     await client.start();
     assertActive();
-    const { models } = await client.createSession();
+    const result = await run(client);
     assertActive();
-    return models
-      ? {
-          currentModelId: models.currentModelId,
-          availableModelIds: models.availableModels.map((model) => model.modelId),
-          availableModels: models.availableModels,
-        }
-      : undefined;
+    return result;
   })();
   try {
     return await Promise.race([inspection, aborted]);
@@ -169,6 +266,7 @@ export async function probeRuntime(
     return {
       ok: true,
       message: "embedded ACP runtime ready",
+      ...handshakeSnapshot(client),
       details: [
         `agent=${agentName}`,
         `command=${agentCommand.agentCommand}`,
@@ -194,6 +292,27 @@ export async function probeRuntime(
   }
 }
 
+function handshakeSnapshot(
+  client: AcpClient,
+): Pick<AcpRuntimeDoctorReport, "agentInfo" | "agentCapabilities"> {
+  const result = client.initializeResult;
+  const info = result?.agentInfo;
+  return {
+    ...(info
+      ? {
+          agentInfo: {
+            name: info.name,
+            version: info.version,
+            ...(info.title == null ? {} : { title: info.title }),
+          },
+        }
+      : {}),
+    ...(result?.agentCapabilities
+      ? { agentCapabilities: structuredClone(result.agentCapabilities) }
+      : {}),
+  };
+}
+
 function createProbeClient(
   options: AcpRuntimeOptions,
   agentName: string,
@@ -202,6 +321,7 @@ function createProbeClient(
 ): AcpClient {
   const clientOptions = {
     ...agentCommand,
+    launchProcess: options.launchProcess,
     cwd: options.cwd,
     agentProcessEnv: options.agentProcessEnv,
     agentProcessEnvAllow: options.agentProcessEnvAllow,

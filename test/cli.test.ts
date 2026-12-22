@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import net from "node:net";
@@ -144,6 +144,42 @@ test("config commands accept command-local --format json", async () => {
   });
 });
 
+test("config command-local --format json applies to early errors", async () => {
+  await withTempHome(async (homeDir) => {
+    for (const args of [
+      ["config", "show", "--format", "json", "--bogus"],
+      ["config", "init", "--format=json", "--bogus"],
+      // A consumed option-looking value must not replace the prior selection.
+      ["config", "show", "--format", "json", "--format", "--format=quiet"],
+      // A rejected padded inline repeat keeps the earlier valid selection.
+      ["config", "show", "--format", "json", "--format= quiet "],
+    ]) {
+      const result = await runCli(args, homeDir);
+      assert.equal(result.code, 2, args.join(" "));
+      assert.equal(parseSingleAcpErrorLine(result.stdout).data?.acpxCode, "USAGE");
+    }
+    for (const args of [
+      ["config", "show", "--format", "quiet", "--format", "--format=json"],
+      ["--format", "quiet", "config", "show", "--format", "json", "--bogus"],
+      ["config", "show", "--", "--format", "json"],
+      ["sessions", "show", "--format", "json"],
+      // A padded inline value must not invent a JSON selection.
+      ["config", "show", "--format", "quiet", "--format= json "],
+    ]) {
+      const result = await runCli(args, homeDir);
+      assert.equal(result.code, 2, args.join(" "));
+      assert.equal(result.stdout, "", args.join(" "));
+    }
+
+    await fs.mkdir(path.join(homeDir, ".acpx"), { recursive: true });
+    await fs.writeFile(path.join(homeDir, ".acpx", "config.json"), "{broken");
+    const broken = await runCli(["config", "show", "--format", "json"], homeDir);
+    assert.equal(broken.code, 1);
+    assert.equal(parseSingleAcpErrorLine(broken.stdout).data?.acpxCode, "RUNTIME");
+    assert.equal(broken.stderr, "");
+  });
+});
+
 test("bootstrap uses the final cwd and MCP config across repeated flag spellings", async (t) => {
   for (const firstInline of [false, true]) {
     for (const lastInline of [false, true]) {
@@ -186,6 +222,27 @@ test("bootstrap uses the final cwd and MCP config across repeated flag spellings
       });
     }
   }
+});
+
+test("configured agents named like top-level commands do not break the CLI", async () => {
+  await withTempHome(async (homeDir) => {
+    const project = path.join(homeDir, "project");
+    await fs.mkdir(project);
+    await fs.writeFile(
+      path.join(project, ".acpxrc.json"),
+      '{"agents":{"status":{"argv":["./bin/agent"]},"sessions":{"argv":["./bin/agent"]}}}',
+    );
+
+    const shown = await runCli(["--cwd", project, "--format", "json", "config", "show"], homeDir);
+    assert.equal(shown.code, 0, shown.stderr || shown.stdout);
+    const config = JSON.parse(shown.stdout) as { agents: Record<string, unknown> };
+    assert.ok(Object.hasOwn(config.agents, "status"));
+    assert.ok(Object.hasOwn(config.agents, "sessions"));
+
+    const listed = await runCli(["--cwd", project, "sessions", "list", "--local"], homeDir);
+    assert.equal(listed.code, 0, listed.stderr);
+    assert.doesNotMatch(listed.stderr, /already have command/);
+  });
 });
 
 test("bootstrap applies the final cwd permission policy to actual agent writes", async () => {
@@ -478,6 +535,19 @@ test("formatPromptSessionBannerLine includes routed-from path when cwd differs",
   );
 });
 
+test("formatPromptSessionBannerLine prefixes a hidden child with the current-directory component", () => {
+  const cwd = path.resolve("project");
+  const record = makeSessionRecord({
+    acpxRecordId: "hidden-child",
+    acpSessionId: "hidden-child",
+    agentCommand: "agent-a",
+    cwd,
+  });
+  const currentCwd = path.join(cwd, ".cache");
+  const line = formatPromptSessionBannerLine(record, currentCwd);
+  assert.ok(line.includes(`(routed from .${path.sep}.cache)`), line);
+});
+
 test("CLI resolves unknown subcommand names as raw agent commands", async () => {
   await withTempHome(async (homeDir) => {
     const cwd = path.join(homeDir, "workspace");
@@ -660,6 +730,19 @@ test(
           `Working directory is unavailable: ${path.join(homeDir, "missing-workspace")}.`,
         ),
       );
+
+      const fileCwd = path.join(homeDir, "workspace-file");
+      await fs.writeFile(fileCwd, "not a directory\n");
+      const fileCwdText = await runCli(
+        ["--cwd", fileCwd, "--agent", process.execPath, "exec", "ping"],
+        homeDir,
+      );
+      assert.equal(fileCwdText.code, 1);
+      assert(
+        fileCwdText.stderr.includes(`Working directory is unavailable: ${fileCwd}.`),
+        fileCwdText.stderr,
+      );
+      assert.doesNotMatch(fileCwdText.stderr, /\.acpxrc\.json/);
     });
   },
 );
@@ -859,6 +942,77 @@ test("sessions new --resume-session loads ACP session and stores resumed ids", a
   });
 });
 
+test("invalid agent environment config fails a resume before the session is closed", async () => {
+  await withTempHome(async (homeDir) => {
+    const cwd = path.join(homeDir, "workspace");
+    await fs.mkdir(cwd, { recursive: true });
+    await fs.mkdir(path.join(homeDir, ".acpx"), { recursive: true });
+    const configPath = path.join(homeDir, ".acpx", "config.json");
+    const command = `${MOCK_AGENT_COMMAND} --supports-load-session`;
+    const writeAgent = (agent: Record<string, unknown>) =>
+      fs.writeFile(configPath, `${JSON.stringify({ agents: { work: { command, ...agent } } })}\n`);
+    const valid = { envAllow: ["KEPT"], env: { MODE: "ok" } };
+    await writeAgent(valid);
+
+    const created = await runCli(
+      ["--cwd", cwd, "--format", "json", "work", "sessions", "new"],
+      homeDir,
+    );
+    assert.equal(created.code, 0, created.stderr);
+    const recordId = (JSON.parse(created.stdout) as { acpxRecordId: string }).acpxRecordId;
+    const recordPath = path.join(
+      homeDir,
+      ".acpx",
+      "sessions",
+      `${encodeURIComponent(recordId)}.json`,
+    );
+    const isOpen = async () =>
+      !(JSON.parse(await fs.readFile(recordPath, "utf8")) as { closed: boolean }).closed;
+    // Start the session's queue owner.
+    const first = await runCli(
+      ["--cwd", cwd, "--format", "quiet", "--ttl", "30", "work", "prompt", "echo first"],
+      homeDir,
+    );
+    assert.equal(first.code, 0, first.stderr);
+    assert.equal(first.stdout.trim(), "first");
+
+    for (const [agent, field] of [
+      [{ envAllow: ["KEPT", ""] }, /agents\.work\.envAllow\[1\]/u],
+      [{ envBlock: ["SECRET_NAME=secret-value"] }, /agents\.work\.envBlock\[0\]/u],
+      [{ env: { MODE: "ok", "SECRET_NAME=x": "secret-value" } }, /agents\.work\.env .*entry 1/u],
+      [{ env: { MODE: "secret-value\u0000" } }, /agents\.work\.env .*entry 0/u],
+    ] as const) {
+      await writeAgent(agent);
+      const resumed = await runCli(
+        ["--cwd", cwd, "work", "sessions", "new", "--resume-session", recordId],
+        homeDir,
+      );
+      assert.notEqual(resumed.code, 0, JSON.stringify(agent));
+      assert.match(resumed.stderr, field);
+      assert.doesNotMatch(resumed.stderr, /secret/iu);
+      assert.equal(await isOpen(), true, JSON.stringify(agent));
+    }
+
+    // After the config is corrected, the original session and its owner still work.
+    await writeAgent(valid);
+    const after = await runCli(
+      ["--cwd", cwd, "--format", "quiet", "--ttl", "0.01", "work", "prompt", "echo after"],
+      homeDir,
+    );
+    assert.equal(after.code, 0, after.stderr);
+    assert.equal(after.stdout.trim(), "after");
+    assert.equal(await isOpen(), true);
+    const resumed = await runCli(
+      ["--cwd", cwd, "--format", "json", "work", "sessions", "new", "--resume-session", recordId],
+      homeDir,
+    );
+    assert.equal(resumed.code, 0, resumed.stderr);
+    assert.equal((JSON.parse(resumed.stdout) as { acpxRecordId: string }).acpxRecordId, recordId);
+    const closed = await runCli(["--cwd", cwd, "work", "sessions", "close"], homeDir);
+    assert.equal(closed.code, 0, closed.stderr);
+  });
+});
+
 test("sessions new --resume-session fails when agent does not support session reuse", async () => {
   await withTempHome(async (homeDir) => {
     const cwd = path.join(homeDir, "workspace");
@@ -1008,6 +1162,60 @@ test("sessions new and ensure accept -s as shorthand for --name", async () => {
     assert.equal(ensuredPayload.name, "ci");
   });
 });
+
+test(
+  "session-created banners do not name the default agent under --agent",
+  { skip: process.platform === "win32" },
+  async () => {
+    await withTempHome(async (homeDir) => {
+      const cwd = path.join(homeDir, "workspace");
+      await fs.mkdir(cwd, { recursive: true });
+      await fs.mkdir(path.join(homeDir, ".acpx"), { recursive: true });
+      await fs.writeFile(
+        path.join(homeDir, ".acpx", "config.json"),
+        `${JSON.stringify({ agents: { codex: { command: MOCK_AGENT_COMMAND } } }, null, 2)}\n`,
+        "utf8",
+      );
+
+      const override = ["--agent", MOCK_AGENT_COMMAND];
+      const secret = ["--agent", `env ACPX_BANNER_MARKER=synthetic-marker ${MOCK_AGENT_COMMAND}`];
+      const labelled = ["--agent", `${MOCK_AGENT_COMMAND} --label 'unknown session'`];
+      const cases: Array<[string[], string[], number, string]> = [
+        [
+          override,
+          ["sessions", "new", "--name", "w"],
+          0,
+          "[acpx] agent: custom command (--agent)\n",
+        ],
+        [
+          override,
+          ["sessions", "ensure", "--name", "w2"],
+          0,
+          "[acpx] agent: custom command (--agent)\n",
+        ],
+        [secret, ["sessions", "new", "--name", "s"], 0, "[acpx] agent: custom command (--agent)\n"],
+        [["codex"], ["sessions", "new", "--name", "c"], 0, "[acpx] agent: codex\n"],
+        [labelled, ["sessions", "show", "missing"], 1, "and agent codex\n"],
+      ];
+      for (const [agentArgs, commandArgs, code, expected] of cases) {
+        const agentFirst = agentArgs[0] === "--agent";
+        const result = await runCli(
+          [
+            ...(agentFirst ? agentArgs : []),
+            "--cwd",
+            cwd,
+            ...(agentFirst ? [] : agentArgs),
+            ...commandArgs,
+          ],
+          homeDir,
+        );
+        assert.equal(result.code, code, result.stderr);
+        assert.ok(result.stderr.includes(expected), result.stderr);
+        assert.ok(!result.stderr.includes("synthetic-marker"), result.stderr);
+      }
+    });
+  },
+);
 
 test("sessions ensure --resume-session loads ACP session when creating missing session", async () => {
   await withTempHome(async (homeDir) => {
@@ -1689,6 +1897,47 @@ test("set returns an error when agent rejects unsupported session config params"
   });
 });
 
+test("a saved config selection the agent rejects on replay names the selection and its replacement", async () => {
+  await withTempHome(async (homeDir) => {
+    const cwd = path.join(homeDir, "workspace");
+    await fs.mkdir(cwd, { recursive: true });
+    await fs.mkdir(path.join(homeDir, ".acpx"), { recursive: true });
+    await fs.writeFile(
+      path.join(homeDir, ".acpx", "config.json"),
+      `${JSON.stringify({ agents: { codex: { command: MOCK_AGENT_WITH_SET_CONFIG_INVALID_PARAMS } } })}\n`,
+      "utf8",
+    );
+    await writeSessionRecord(homeDir, {
+      acpxRecordId: "stale-config-replay",
+      acpSessionId: "stale-config-replay",
+      agentCommand: MOCK_AGENT_WITH_SET_CONFIG_INVALID_PARAMS,
+      cwd,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastUsedAt: "2026-01-01T00:00:00.000Z",
+      closed: false,
+      acpx: { desired_config_options: { reasoning_effort: "xhigh" } },
+    });
+
+    const text = await runCli(["--cwd", cwd, "codex", "prompt", "hi"], homeDir);
+    assert.equal(text.code, 1, text.stdout + text.stderr);
+    const output = text.stdout + text.stderr;
+    assert.match(output, /saved session config option reasoning_effort = "xhigh"/);
+    assert.match(output, /replace it with `acpx <agent> \[-s <name>\] set <key> <value>`/);
+
+    const json = await runCli(["--cwd", cwd, "--format", "json", "codex", "prompt", "hi"], homeDir);
+    assert.equal(json.code, 1, json.stdout + json.stderr);
+    const replayError = json.stdout
+      .trim()
+      .split("\n")
+      .map(
+        (line) => JSON.parse(line) as { id?: unknown; error?: { data?: { detailCode?: string } } },
+      )
+      .filter((line) => line.error?.data?.detailCode === "SESSION_CONFIG_OPTION_REPLAY_FAILED");
+    assert.equal(replayError.length, 1, json.stdout);
+    assert.equal(replayError[0]?.id, null);
+  });
+});
+
 test("--ttl flag is parsed for sessions commands", async () => {
   await withTempHome(async (homeDir) => {
     const ok = await runCli(["--ttl", "30", "--format", "json", "sessions", "--local"], homeDir);
@@ -2245,18 +2494,142 @@ test("--json-strict suppresses session banners on stderr", async () => {
 test("prompt exits with NO_SESSION when no session exists (no auto-create)", async () => {
   await withTempHome(async (homeDir) => {
     const cwd = path.join(homeDir, "workspace", "packages", "app");
-    await fs.mkdir(cwd, { recursive: true });
+    // Keep the search boundary local even when the test runs with TMPDIR inside a checkout.
+    await fs.mkdir(path.join(cwd, ".git"), { recursive: true });
 
     const result = await runCli(["--cwd", cwd, "codex", "hello"], homeDir);
 
     assert.equal(result.code, 4);
+    if (process.platform === "win32") {
+      assert.match(result.stderr, /Create one \(PowerShell 7\.3\+\): acpx --cwd '/);
+      return;
+    }
     const escapedCwd = escapeRegex(cwd);
     assert.match(
       result.stderr,
       new RegExp(
-        `⚠ No acpx session found \\(searched up to ${escapedCwd}\\)\\.\\nCreate one: acpx codex sessions new\\n?`,
+        `⚠ No acpx session found \\(searched up to ${escapedCwd}\\)\\.\\nCreate one: acpx --cwd ${escapedCwd} codex sessions new\\n?`,
       ),
     );
+  });
+});
+
+test("a missing scoped session exits the same whatever its name says", async () => {
+  await withTempHome(async (homeDir) => {
+    const results = new Map<string, { code: number | null; stderr: string }>();
+    for (const name of [
+      "plain",
+      "unknown session",
+      "session abc not found",
+      "resource not found",
+    ]) {
+      for (const args of [
+        ["show", name],
+        ["history", name],
+        ["close", name],
+        ["watch", "--name", name],
+      ]) {
+        results.set(args.join(" "), await runCli(["codex", "sessions", ...args], homeDir));
+      }
+    }
+    for (const [label, result] of results) {
+      assert.equal(result.code, 1, `${label}: ${result.stderr}`);
+      assert.doesNotMatch(result.stderr, /missing or stale/, label);
+    }
+  });
+});
+
+function hintedSessionArgs(stderr: string): string[] {
+  const match = /\nCreate one: acpx (.+)\n?$/.exec(stderr);
+  assert.ok(match, stderr);
+  // Parse the actual suggestion before executing it through the CLI fixture.
+  return execFileSync("sh", ["-c", `printf '%s\\0' ${match[1]}`], { encoding: "utf8" })
+    .split("\0")
+    .slice(0, -1);
+}
+
+test("NO_SESSION hint for an --agent override creates the session the prompt routes to", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX shell quoting assertion");
+    return;
+  }
+  await withTempHome(async (homeDir) => {
+    const cwd = path.join(homeDir, "workspace with spaces");
+    await fs.mkdir(cwd, { recursive: true });
+    const sessionName = "work's report";
+    const promptArgs = ["--agent", MOCK_AGENT_COMMAND, "--cwd", cwd, "prompt", "-s", sessionName];
+    const missing = await runCli([...promptArgs, "echo hint-ok"], homeDir);
+    assert.equal(missing.code, 4);
+    const hintedArgs = hintedSessionArgs(missing.stderr);
+    assert.deepEqual(hintedArgs, [
+      "--cwd",
+      cwd,
+      "--agent",
+      MOCK_AGENT_COMMAND,
+      "sessions",
+      "new",
+      "--name",
+      sessionName,
+    ]);
+    const created = await runCli(hintedArgs, homeDir);
+    assert.equal(created.code, 0, created.stderr);
+    const routed = await runCli([...promptArgs, "echo hint-ok"], homeDir);
+    assert.equal(routed.code, 0, routed.stderr);
+    assert.match(routed.stdout, /hint-ok/);
+  });
+});
+
+test("NO_SESSION hint keeps shell characters of an --agent override literal", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX shell quoting assertion");
+    return;
+  }
+  await withTempHome(async (homeDir) => {
+    const cwd = path.join(homeDir, "workspace");
+    await fs.mkdir(cwd, { recursive: true });
+    const override = `node /opt/$team/agent.js --label "a b's"`;
+    const result = await runCli(
+      ["--agent", override, "--cwd", cwd, "prompt", "-s", "work", "hello"],
+      homeDir,
+    );
+    assert.equal(result.code, 4);
+    assert.deepEqual(hintedSessionArgs(result.stderr), [
+      "--cwd",
+      cwd,
+      "--agent",
+      override,
+      "sessions",
+      "new",
+      "--name",
+      "work",
+    ]);
+  });
+});
+
+test("NO_SESSION hint preserves a default agent named like a command", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX shell quoting assertion");
+    return;
+  }
+  await withTempHome(async (homeDir) => {
+    const cwd = path.join(homeDir, "workspace");
+    await fs.mkdir(cwd);
+    await fs.writeFile(
+      path.join(cwd, ".acpxrc.json"),
+      JSON.stringify({
+        defaultAgent: "status",
+        agents: { status: { argv: [process.execPath, MOCK_AGENT_PATH] } },
+      }),
+    );
+    const missing = await runCli(["--cwd", cwd, "prompt", "echo hint-ok"], homeDir);
+    assert.equal(missing.code, 4);
+    const args = hintedSessionArgs(missing.stderr);
+    assert.deepEqual(args, ["--cwd", cwd, "sessions", "new"]);
+    const created = await runCli(args, homeDir);
+    assert.equal(created.code, 0, created.stderr);
+    const routed = await runCli(["--cwd", cwd, "prompt", "echo hint-ok"], homeDir);
+    assert.equal(routed.code, 0, routed.stderr);
+    assert.match(routed.stdout, /hint-ok/);
   });
 });
 
@@ -2309,6 +2682,208 @@ test("set command exits with NO_SESSION when no session exists", async () => {
 
     assert.equal(result.code, 4);
     assert.match(result.stderr, /No acpx session found/);
+  });
+});
+
+async function readRecordedRequests(
+  requestLog: string,
+): Promise<Array<{ method?: string; params?: { configId?: string; value?: unknown } }>> {
+  return (await fs.readFile(requestLog, "utf8"))
+    .trim()
+    .split("\n")
+    .map(
+      (line) =>
+        JSON.parse(line) as { method?: string; params?: { configId?: string; value?: unknown } },
+    );
+}
+
+test("set sends a non-model value exactly as given, padding included", async () => {
+  await withTempHome(async (homeDir) => {
+    const cwd = path.join(homeDir, "workspace");
+    await fs.mkdir(cwd, { recursive: true });
+    await fs.mkdir(path.join(homeDir, ".acpx"), { recursive: true });
+    await fs.writeFile(
+      path.join(homeDir, ".acpx", "config.json"),
+      `${JSON.stringify({ agents: { codex: { command: MOCK_AGENT_COMMAND } } }, null, 2)}\n`,
+      "utf8",
+    );
+
+    const sessionId = "padded-config-session";
+    await writeSessionRecord(homeDir, {
+      acpxRecordId: sessionId,
+      acpSessionId: sessionId,
+      agentCommand: MOCK_AGENT_COMMAND,
+      cwd,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastUsedAt: "2026-01-01T00:00:00.000Z",
+      closed: false,
+    });
+
+    const requestLog = path.join(homeDir, "requests.log");
+    const result = await runCli(
+      ["--cwd", cwd, "--format", "json", "codex", "set", "verbosity", " compact "],
+      homeDir,
+      { env: { ACPX_TEST_REQUEST_LOG: requestLog } },
+    );
+    assert.equal(result.code, 0, result.stderr);
+
+    const setRequest = (await readRecordedRequests(requestLog)).find(
+      (request) => request.method === "session/set_config_option",
+    );
+    assert.ok(setRequest, "expected a session/set_config_option request");
+    assert.equal(setRequest.params?.configId, "verbosity");
+    assert.equal(setRequest.params?.value, " compact ");
+  });
+});
+
+test("set model still resolves a padded selector to the advertised model id", async () => {
+  await withTempHome(async (homeDir) => {
+    const cwd = path.join(homeDir, "workspace");
+    await fs.mkdir(cwd, { recursive: true });
+    await fs.mkdir(path.join(homeDir, ".acpx"), { recursive: true });
+    const agentCommand = `${MOCK_AGENT_COMMAND} --model-config-id model`;
+    await fs.writeFile(
+      path.join(homeDir, ".acpx", "config.json"),
+      `${JSON.stringify({ agents: { codex: { command: agentCommand } } }, null, 2)}\n`,
+      "utf8",
+    );
+
+    const sessionId = "padded-model-session";
+    await writeSessionRecord(homeDir, {
+      acpxRecordId: sessionId,
+      acpSessionId: sessionId,
+      agentCommand,
+      cwd,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastUsedAt: "2026-01-01T00:00:00.000Z",
+      closed: false,
+    });
+
+    const requestLog = path.join(homeDir, "requests.log");
+    const result = await runCli(
+      ["--cwd", cwd, "--format", "json", "codex", "set", "model", "  gpt-5.4  "],
+      homeDir,
+      { env: { ACPX_TEST_REQUEST_LOG: requestLog } },
+    );
+    assert.equal(result.code, 0, result.stderr);
+
+    const setRequest = (await readRecordedRequests(requestLog)).find(
+      (request) => request.method === "session/set_config_option",
+    );
+    assert.ok(setRequest, "expected a session/set_config_option request");
+    assert.equal(setRequest.params?.value, "gpt-5.4");
+  });
+});
+
+test("set normalizes a padded value for a model control whose id is not model", async () => {
+  await withTempHome(async (homeDir) => {
+    const cwd = path.join(homeDir, "workspace");
+    await fs.mkdir(cwd, { recursive: true });
+    await fs.mkdir(path.join(homeDir, ".acpx"), { recursive: true });
+    const agentCommand = `${MOCK_AGENT_COMMAND} --model-config-id llm`;
+    await fs.writeFile(
+      path.join(homeDir, ".acpx", "config.json"),
+      `${JSON.stringify({ agents: { codex: { command: agentCommand } } }, null, 2)}\n`,
+      "utf8",
+    );
+
+    const sessionId = "padded-llm-session";
+    await writeSessionRecord(homeDir, {
+      acpxRecordId: sessionId,
+      acpSessionId: sessionId,
+      agentCommand,
+      cwd,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastUsedAt: "2026-01-01T00:00:00.000Z",
+      closed: false,
+      // The CLI identifies the model control from the catalog the last
+      // connection stored, which is what a real session record carries.
+      acpx: {
+        model_control: "config_option",
+        current_model_id: "default-model",
+        available_models: ["default-model", "smart-model"],
+        config_options: [
+          {
+            id: "llm",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "default-model",
+            options: [
+              { value: "default-model", name: "Default" },
+              { value: "smart-model", name: "Smart" },
+            ],
+          },
+        ],
+      },
+    });
+
+    const requestLog = path.join(homeDir, "requests.log");
+    const result = await runCli(
+      ["--cwd", cwd, "--format", "json", "codex", "set", "llm", " smart-model "],
+      homeDir,
+      { env: { ACPX_TEST_REQUEST_LOG: requestLog } },
+    );
+    assert.equal(result.code, 0, result.stderr);
+
+    const setRequest = (await readRecordedRequests(requestLog)).find(
+      (request) => request.method === "session/set_config_option",
+    );
+    assert.ok(setRequest, "expected a session/set_config_option request");
+    assert.equal(setRequest.params?.configId, "llm");
+    assert.equal(setRequest.params?.value, "smart-model");
+  });
+});
+
+test("set trims a padded selector once after load when the record has no catalog", async () => {
+  await withTempHome(async (homeDir) => {
+    const cwd = path.join(homeDir, "workspace");
+    await fs.mkdir(cwd, { recursive: true });
+    await fs.mkdir(path.join(homeDir, ".acpx"), { recursive: true });
+    const agentCommand = `${MOCK_AGENT_COMMAND} --model-config-id llm`;
+    await fs.writeFile(
+      path.join(homeDir, ".acpx", "config.json"),
+      `${JSON.stringify({ agents: { codex: { command: agentCommand } } }, null, 2)}\n`,
+      "utf8",
+    );
+
+    const sessionId = "catalogless-llm-session";
+    await writeSessionRecord(homeDir, {
+      acpxRecordId: sessionId,
+      acpSessionId: sessionId,
+      agentCommand,
+      cwd,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastUsedAt: "2026-01-01T00:00:00.000Z",
+      closed: false,
+    });
+
+    const requestLog = path.join(homeDir, "requests.log");
+    const result = await runCli(
+      ["--cwd", cwd, "--format", "json", "codex", "set", "llm", " smart-model "],
+      homeDir,
+      { env: { ACPX_TEST_REQUEST_LOG: requestLog } },
+    );
+    assert.equal(result.code, 0, result.stderr);
+
+    const setRequests = (await readRecordedRequests(requestLog)).filter(
+      (request) => request.method === "session/set_config_option",
+    );
+    assert.deepEqual(
+      setRequests.map((request) => request.params?.value),
+      ["smart-model"],
+    );
+  });
+});
+test("set rejects a whitespace-only value before connecting", async () => {
+  await withTempHome(async (homeDir) => {
+    const cwd = path.join(homeDir, "workspace");
+    await fs.mkdir(cwd, { recursive: true });
+
+    const result = await runCli(["--cwd", cwd, "codex", "set", "verbosity", "   "], homeDir);
+
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /Config option value must not be empty/);
   });
 });
 
@@ -3021,6 +3596,51 @@ test("sessions prune dry-run previews closed sessions without deleting", async (
   });
 });
 
+test("sessions prune --before rejects impossible calendar dates without deleting", async () => {
+  await withTempHome(async (homeDir) => {
+    const cwd = path.join(homeDir, "workspace");
+    const sessionDir = path.join(homeDir, ".acpx", "sessions");
+    await fs.mkdir(cwd, { recursive: true });
+
+    await writeSessionRecord(homeDir, {
+      acpxRecordId: "prune-invalid-before",
+      acpSessionId: "prune-invalid-before",
+      agentCommand: AGENT_REGISTRY.codex,
+      cwd,
+      createdAt: "2026-03-01T00:00:00.000Z",
+      lastUsedAt: "2026-03-01T00:10:00.000Z",
+      closed: true,
+      closedAt: "2026-03-01T00:10:00.000Z",
+    });
+
+    const streamFile = path.join(
+      sessionDir,
+      `${encodeURIComponent("prune-invalid-before")}.stream.ndjson`,
+    );
+    await fs.writeFile(streamFile, "event-data\n", "utf8");
+    const recordPath = sessionFilePath(homeDir, "prune-invalid-before");
+
+    for (const before of [
+      "2026-02-30",
+      " 2026-02-30",
+      "2026-2-30",
+      "2026/2/30",
+      "February 30, 2026",
+    ]) {
+      const result = await runCli(
+        ["--cwd", cwd, "codex", "sessions", "prune", "--before", before, "--include-history"],
+        homeDir,
+      );
+
+      assert.equal(result.code, 2, `${before}: ${result.stdout}${result.stderr}`);
+      assert.match(result.stderr, /valid date/, before);
+      assert.ok(await fileExists(recordPath), before);
+      assert.ok(await fileExists(streamFile), before);
+      assert.equal(await fs.readFile(streamFile, "utf8"), "event-data\n", before);
+    }
+  });
+});
+
 test("sessions prune supports json output and include-history", async () => {
   await withTempHome(async (homeDir) => {
     const cwd = path.join(homeDir, "workspace");
@@ -3062,6 +3682,30 @@ test("sessions prune supports json output and include-history", async () => {
     assert.deepEqual(payload.pruned, ["prune-json"]);
     assert.ok(!(await fileExists(sessionFilePath(homeDir, "prune-json"))));
     assert.ok(!(await fileExists(streamFile)));
+  });
+});
+
+test("local session reads leave an empty home untouched", async () => {
+  await withTempHome(async (homeDir) => {
+    const sessionDir = path.join(homeDir, ".acpx", "sessions");
+    const exportPath = path.join(homeDir, "export.json");
+    const commands: Array<[string[], number]> = [
+      [["sessions", "list", "--local"], 0],
+      [["sessions", "show"], 1],
+      [["sessions", "read"], 1],
+      [["sessions", "history"], 1],
+      [["sessions", "export", "--output", exportPath], 2],
+      [["sessions", "prune", "--dry-run"], 0],
+      [["sessions", "prune"], 0],
+      [["status"], 0],
+      [["cancel"], 0],
+      [["set-mode", "plan"], 4],
+    ];
+    for (const [command, code] of commands) {
+      const result = await runCli(["--format", "json", "pi", ...command], homeDir);
+      assert.equal(result.code, code, result.stderr);
+      assert.equal(await fileExists(sessionDir), false, command.join(" "));
+    }
   });
 });
 
@@ -3440,6 +4084,104 @@ for (const mode of ["json", "strict", "quiet", "config-quiet"] as const) {
   });
 }
 
+test("agents sharing a command with an agent environment are rejected only for session use", async () => {
+  await withTempHome(async (homeDir) => {
+    const cwd = path.join(homeDir, "workspace");
+    await fs.mkdir(cwd, { recursive: true });
+    await fs.mkdir(path.join(homeDir, ".acpx"), { recursive: true });
+    await fs.writeFile(
+      path.join(homeDir, ".acpx", "config.json"),
+      `${JSON.stringify({
+        agents: {
+          work: { command: MOCK_AGENT_COMMAND, envAllow: [], env: { TOKEN: "work" } },
+          plain: { command: MOCK_AGENT_COMMAND },
+        },
+      })}\n`,
+      "utf8",
+    );
+
+    // Inspection and one-shot launches do not share a queue owner.
+    const shown = await runCli(["--cwd", cwd, "config", "show"], homeDir);
+    assert.equal(shown.code, 0, shown.stderr);
+    for (const agent of ["work", "plain"]) {
+      const exec = await runCli(
+        ["--cwd", cwd, "--format", "quiet", agent, "exec", "echo hi"],
+        homeDir,
+      );
+      assert.equal(exec.code, 0, exec.stderr);
+      assert.equal(exec.stdout.trim(), "hi");
+    }
+
+    // Starting or joining a persistent session would share one environment.
+    for (const args of [
+      ["work", "sessions", "new"],
+      ["plain", "sessions", "new"],
+      ["plain", "prompt", "echo hi"],
+    ]) {
+      const result = await runCli(["--cwd", cwd, ...args], homeDir);
+      assert.notEqual(result.code, 0, args.join(" "));
+      assert.match(result.stderr, /Agents "work" and "plain" use the same command/u);
+    }
+
+    // A raw --agent command is checked against configured agents as well.
+    const override = await runCli(
+      ["--cwd", cwd, "--agent", MOCK_AGENT_COMMAND, "prompt", "echo hi"],
+      homeDir,
+    );
+    assert.notEqual(override.code, 0);
+    assert.match(override.stderr, /Agents "work" and "--agent .+" use the same command/u);
+  });
+});
+
+test("agents with equivalent environment policies share a session command", async () => {
+  await withTempHome(async (homeDir) => {
+    const cwd = path.join(homeDir, "workspace");
+    await fs.mkdir(cwd, { recursive: true });
+    await fs.mkdir(path.join(homeDir, ".acpx"), { recursive: true });
+    await fs.writeFile(
+      path.join(homeDir, ".acpx", "config.json"),
+      `${JSON.stringify({
+        agents: {
+          work: { command: MOCK_AGENT_COMMAND, envAllow: ["KEPT"], env: { TOKEN: "shared" } },
+          review: {
+            command: MOCK_AGENT_COMMAND,
+            envAllow: ["KEPT", "KEPT"],
+            envBlock: [],
+            env: { TOKEN: "shared" },
+          },
+        },
+      })}\n`,
+      "utf8",
+    );
+    const env = { KEPT: "kept", DROPPED: "dropped" };
+    const envPrompt = "env KEPT DROPPED TOKEN";
+    const expectedEnv = { KEPT: "kept", TOKEN: "shared" };
+
+    const created = await runCli(["--cwd", cwd, "work", "sessions", "new"], homeDir, { env });
+    assert.equal(created.code, 0, created.stderr);
+    const ensured = await runCli(["--cwd", cwd, "review", "sessions", "ensure"], homeDir, { env });
+    assert.equal(ensured.code, 0, ensured.stderr);
+    for (const agent of ["review", "work"]) {
+      const prompted = await runCli(
+        ["--cwd", cwd, "--format", "quiet", "--ttl", "0.01", agent, "prompt", envPrompt],
+        homeDir,
+        { env },
+      );
+      assert.equal(prompted.code, 0, `${agent}: ${prompted.stderr}`);
+      assert.deepEqual(JSON.parse(prompted.stdout), expectedEnv);
+    }
+
+    // A raw command inherits everything, so it differs from both and is refused.
+    const raw = await runCli(
+      ["--cwd", cwd, "--agent", MOCK_AGENT_COMMAND, "prompt", "echo hi"],
+      homeDir,
+      { env },
+    );
+    assert.notEqual(raw.code, 0);
+    assert.match(raw.stderr, /Agents "(work|review)" and "--agent .+" use the same command/u);
+  });
+});
+
 test("exec subcommand works when disableExec is false", async () => {
   await withTempHome(async (homeDir) => {
     const cwd = path.join(homeDir, "workspace");
@@ -3453,6 +4195,13 @@ test("exec subcommand works when disableExec is false", async () => {
           disableExec: false,
           agents: {
             codex: { command: MOCK_AGENT_COMMAND },
+            // An agent with its own environment needs a command no other agent uses.
+            isolated: {
+              command: `${MOCK_AGENT_COMMAND} --supports-close-session`,
+              envAllow: ["KEPT", "BLOCKED"],
+              envBlock: ["BLOCKED"],
+              env: { INJECTED: "from-config" },
+            },
           },
         },
         null,
@@ -3468,6 +4217,27 @@ test("exec subcommand works when disableExec is false", async () => {
 
     // exec should work (exit code 0) since disableExec is false
     assert.equal(result.code, 0, result.stderr);
+
+    const expectedEnv = { KEPT: "kept", INJECTED: "from-config" };
+    const envPrompt = "env KEPT BLOCKED DROPPED INJECTED";
+    const env = { KEPT: "kept", BLOCKED: "blocked", DROPPED: "dropped" };
+    const isolatedExec = await runCli(
+      ["--cwd", cwd, "--format", "quiet", "isolated", "exec", envPrompt],
+      homeDir,
+      { env },
+    );
+    assert.equal(isolatedExec.code, 0, isolatedExec.stderr);
+    assert.deepEqual(JSON.parse(isolatedExec.stdout), expectedEnv);
+
+    const created = await runCli(["--cwd", cwd, "isolated", "sessions", "new"], homeDir, { env });
+    assert.equal(created.code, 0, created.stderr);
+    const isolatedPrompt = await runCli(
+      ["--cwd", cwd, "--format", "quiet", "--ttl", "0.01", "isolated", "prompt", envPrompt],
+      homeDir,
+      { env },
+    );
+    assert.equal(isolatedPrompt.code, 0, isolatedPrompt.stderr);
+    assert.deepEqual(JSON.parse(isolatedPrompt.stdout), expectedEnv);
   });
 });
 

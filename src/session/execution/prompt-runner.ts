@@ -1,7 +1,12 @@
-import { resolveRequestedConfigOption, resolveRequestedModelId } from "../../acp/model-support.js";
+import {
+  modelSelectorValue,
+  resolveRequestedConfigOption,
+  resolveRequestedModelId,
+} from "../../acp/model-support.js";
 import { TimeoutError, withTimeout } from "../../async-control.js";
 import {
   withConnectedSession,
+  type FullConnectedSessionController,
   type WithConnectedSessionOptions,
   type WithConnectedSessionResult,
 } from "../../runtime/engine/connected-session.js";
@@ -22,7 +27,7 @@ export type ActiveSessionController = QueueOwnerActiveSessionController;
 
 type SessionControlConnectionOptions = SessionConnectionOptions & {
   sessionRecordId: string;
-  onClientAvailable?: (controller: ActiveSessionController) => void;
+  onClientAvailable?: (controller: FullConnectedSessionController) => void;
   onClientClosed?: () => void;
 };
 
@@ -33,6 +38,7 @@ export type RunSessionSetModeDirectOptions = SessionControlConnectionOptions & {
 export type RunSessionSetConfigOptionDirectOptions = SessionControlConnectionOptions & {
   configId: string;
   value: string;
+  normalizeModelSelector?: boolean;
 };
 
 export type RunSessionSetModelDirectOptions = SessionControlConnectionOptions & {
@@ -56,6 +62,7 @@ function buildDirectConnectedSessionOptions<T>(
     saveRecord: writeSessionRecord,
     mcpServers: options.mcpServers,
     nonInteractivePermissions: options.nonInteractivePermissions,
+    agentProcessEnvironment: options.agentProcessEnvironment,
     authCredentials: options.authCredentials,
     authPolicy: options.authPolicy,
     fs: options.fs,
@@ -155,20 +162,26 @@ export async function runSessionSetConfigOptionDirect(
       { ...options, replacingConfigOption: { key: options.configId } },
       async ({ client, sessionId, record }) => {
         const models = advertisedModelState(record.acpx);
-        const { modelConfigId, resolvedValue } = resolveRequestedConfigOption({
+        const value = modelSelectorValue({
           configId: options.configId,
           value: options.value,
+          modelConfigId: models?.configId,
+          normalizeModelSelector: options.normalizeModelSelector,
+        });
+        const { modelConfigId, resolvedValue } = resolveRequestedConfigOption({
+          configId: options.configId,
+          value,
           models,
           agentCommand: record.agentCommand,
         });
         const response = await withTimeout(
-          client.setSessionConfigOption(sessionId, options.configId, options.value, models),
+          client.setSessionConfigOption(sessionId, options.configId, value, models),
           options.timeoutMs,
         );
         record.acpx = applyConfigOptionSelection(
           record.acpx,
           options.configId,
-          options.value,
+          value,
           response,
           modelConfigId,
           resolvedValue,

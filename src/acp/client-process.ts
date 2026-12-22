@@ -1,7 +1,11 @@
-import { execFile, type ChildProcess, type ChildProcessByStdio } from "node:child_process";
+import { execFile, spawn, type ChildProcess, type ChildProcessByStdio } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
+import type { AcpClientOptions } from "../types.js";
+
+export const launchLocalProcess: NonNullable<AcpClientOptions["launchProcess"]> = (...args) =>
+  spawn(...args);
 
 export const PROCESS_HELPER_TIMEOUT_MS = 8_000;
 export const PROCESS_HELPER_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
@@ -51,12 +55,9 @@ export async function runTimedExecFile(
         return;
       }
       settled = true;
-      const killed = child.kill("SIGKILL");
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      child.unref();
+      const { killed, errorOptions } = releaseTimedOutChild(child);
       reject(
-        Object.assign(new Error(`${command} timed out after ${timeoutMs}ms`), {
+        Object.assign(new Error(`${command} timed out after ${timeoutMs}ms`, errorOptions), {
           code: "ETIMEDOUT",
           killed,
           signal: "SIGKILL" as const,
@@ -64,6 +65,49 @@ export async function runTimedExecFile(
       );
     }, timeoutMs);
   });
+}
+
+// The deadline has already claimed the promise, so a throw here would leave it
+// pending forever. Run every step and report unexpected failures as the cause.
+function releaseTimedOutChild(child: ChildProcess): {
+  killed: boolean;
+  errorOptions?: ErrorOptions;
+} {
+  let killed = false;
+  const errors: unknown[] = [];
+  const steps = [
+    () => {
+      killed = child.kill("SIGKILL");
+    },
+    () => child.stdout?.destroy(),
+    () => child.stderr?.destroy(),
+  ];
+  for (const step of steps) {
+    try {
+      step();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  try {
+    child.unref();
+  } catch (error) {
+    if (!isReleasedChildHandle(error)) {
+      errors.push(error);
+    }
+  }
+  if (errors.length === 0) {
+    return { killed };
+  }
+  const cause =
+    errors.length === 1 ? errors[0] : new AggregateError(errors, "Timeout cleanup failed");
+  return { killed, errorOptions: { cause } };
+}
+
+// Deno's node:child_process throws BadResource from unref() once the runtime has
+// reaped the child but before its exit reaches JavaScript; nothing is left to release.
+function isReleasedChildHandle(error: unknown): boolean {
+  return error instanceof Error && error.name === "BadResource";
 }
 
 export type CommandParts = {

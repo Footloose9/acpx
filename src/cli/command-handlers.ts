@@ -1,10 +1,12 @@
 import path from "node:path";
 import { Command, InvalidArgumentError } from "commander";
 import { isLegacyZedCodexAcpInvocation } from "../acp/codex-compat.js";
-import { AcpxOperationalError, AgentSpawnError } from "../errors.js";
+import { modelStateFromConfigOptions } from "../acp/model-support.js";
+import { AcpxOperationalError, AgentSpawnError, SessionResolutionError } from "../errors.js";
 import type { SessionListResult } from "../session/execution/contracts.js";
 import { exportSession } from "../session/export.js";
 import { importSession } from "../session/import.js";
+import { advertisedModelState } from "../session/model-state.js";
 import {
   findGitRepositoryRoot,
   findSession,
@@ -28,6 +30,7 @@ import {
   resolveOutputPolicy,
   resolvePermissionMode,
   resolvePromptFlags,
+  resolveSessionAgentInvocation,
   resolveSessionNameFromFlags,
   resolveSessionsListFlags,
   type ExecFlags,
@@ -134,7 +137,7 @@ function buildSessionStartOptions(params: {
   permissionPolicy?: PermissionPolicy;
 }): Parameters<SessionModule["createSession"]>[0] {
   return {
-    ...sessionConnectionOptions(params.globalFlags, params.config),
+    ...sessionConnectionOptions(params.globalFlags, params.config, params.agent),
     agentCommand: params.agent.agentCommand,
     agentArgv: params.agent.agentArgv,
     cwd: params.agent.cwd,
@@ -170,6 +173,12 @@ async function printLocalSessionsList(
   printSessionsByFormat(filtered, format);
 }
 
+// Under --agent, agentName is only the default agent the resolver fell back to.
+// The raw override command can carry credentials, so it is not echoed to stderr.
+function agentLabel(agent: ResolvedAgentInvocation, globalFlags: GlobalFlags): string {
+  return globalFlags.agent ? "custom command (--agent)" : agent.agentName;
+}
+
 function missingScopedSessionMessage(
   agent: ResolvedAgentInvocation,
   sessionName: string | undefined,
@@ -188,18 +197,53 @@ async function findScopedSessionOrThrow(
     cwd: agent.cwd,
     name: sessionName,
     includeClosed: true,
+    readOnly: true,
   });
 
   if (!record) {
-    throw new Error(missingScopedSessionMessage(agent, sessionName));
+    throw new SessionResolutionError(missingScopedSessionMessage(agent, sessionName));
   }
 
   return record;
 }
 
+// Single quotes preserve shell metacharacters; Windows hints explicitly target PowerShell.
+function quoteShellArg(value: string): string {
+  if (process.platform === "win32") {
+    return `'${value.replace(/['\u2018\u2019\u201a\u201b]/gu, "$&$&")}'`;
+  }
+  return /^[\w./:=@%+,-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+// A session created by `acpx <name>` belongs to that agent's command, so with an
+// `--agent` override the hint must repeat the override to create a matching session.
+function createSessionCommand(
+  agentName: string | undefined,
+  agentOverride: string | undefined,
+  cwd: string,
+  sessionName: string | undefined,
+): string {
+  const agentArgs =
+    agentOverride === undefined
+      ? agentName
+        ? quoteShellArg(agentName)
+        : undefined
+      : `--agent ${quoteShellArg(agentOverride)}`;
+  return [
+    "acpx",
+    `--cwd ${quoteShellArg(cwd)}`,
+    agentArgs,
+    "sessions new",
+    sessionName ? `--name ${quoteShellArg(sessionName)}` : undefined,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
 async function findRoutedSessionOrThrow(
   agentCommand: string,
-  agentName: string,
+  agentName: string | undefined,
+  agentOverride: string | undefined,
   cwd: string,
   sessionName: string | undefined,
 ): Promise<SessionRecord> {
@@ -211,17 +255,16 @@ async function findRoutedSessionOrThrow(
     cwd,
     name: sessionName,
     boundary: walkBoundary,
+    readOnly: true,
   });
 
   if (record) {
     return record;
   }
 
-  const createCmd = sessionName
-    ? `acpx ${agentName} sessions new --name ${sessionName}`
-    : `acpx ${agentName} sessions new`;
+  const createCmd = createSessionCommand(agentName, agentOverride, cwd, sessionName);
   throw new NoSessionError(
-    `⚠ No acpx session found (searched up to ${walkBoundary}).\nCreate one: ${createCmd}`,
+    `⚠ No acpx session found (searched up to ${walkBoundary}).\nCreate one${process.platform === "win32" ? " (PowerShell 7.3+)" : ""}: ${createCmd}`,
   );
 }
 
@@ -238,7 +281,7 @@ export async function handlePrompt(
   const permissionMode = resolvePermissionMode(globalFlags, config.defaultPermissions);
   const permissionPolicy = await resolvePermissionPolicyFromFlags(globalFlags);
   const prompt = await readPromptInput(promptFlags.file, promptParts.join(" "), globalFlags.cwd);
-  const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
+  const agent = resolveSessionAgentInvocation(explicitAgentName, globalFlags, config);
   const [
     { createOutputFormatter },
     { printPromptSessionBanner, printQueuedPromptByFormat },
@@ -246,10 +289,22 @@ export async function handlePrompt(
   ] = await Promise.all([loadOutputModule(), loadOutputRenderModule(), loadSessionModule()]);
   const record = await findRoutedSessionOrThrow(
     agent.agentCommand,
-    agent.agentName,
+    explicitAgentName,
+    globalFlags.agent,
     agent.cwd,
     resolveSessionNameFromFlags(flags, command),
   );
+  if (promptFlags.expectRecord !== undefined && record.acpxRecordId !== promptFlags.expectRecord) {
+    throw new AcpxOperationalError(
+      "The selected session has a different acpxRecordId. Select the session again before prompting.",
+      {
+        outputCode: "NO_SESSION",
+        detailCode: "SESSION_RECORD_MISMATCH",
+        origin: "cli",
+        retryable: false,
+      },
+    );
+  }
   const outputFormatter = createOutputFormatter(outputPolicy.format, {
     jsonContext: {
       sessionId: record.acpxRecordId,
@@ -260,7 +315,7 @@ export async function handlePrompt(
   await printPromptSessionBanner(record, agent.cwd, outputPolicy.format, outputPolicy.jsonStrict);
   const send = (submission: ForegroundSubmission | undefined) =>
     sendSession({
-      ...sessionConnectionOptions(globalFlags, config),
+      ...sessionConnectionOptions(globalFlags, config, agent),
       sessionId: record.acpxRecordId,
       prompt,
       mcpConfigPath: config.mcpConfigPath,
@@ -337,7 +392,7 @@ export async function handleExec(
   const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
 
   const result = await runOnce({
-    ...sessionConnectionOptions(globalFlags, config),
+    ...sessionConnectionOptions(globalFlags, config, agent),
     agentCommand: agent.agentCommand,
     agentArgv: agent.agentArgv,
     cwd: agent.cwd,
@@ -465,6 +520,7 @@ export async function handleCancel(
     cwd: agent.cwd,
     name: resolveSessionNameFromFlags(flags, command),
     boundary: walkBoundary,
+    readOnly: true,
   });
 
   if (!record) {
@@ -479,6 +535,46 @@ export async function handleCancel(
   printCancelResultByFormat(result, globalFlags.format);
 }
 
+export async function handleSteer(
+  explicitAgentName: string | undefined,
+  promptParts: string[],
+  flags: StatusFlags,
+  command: Command,
+  config: ResolvedAcpxConfig,
+): Promise<void> {
+  const globalFlags = resolveGlobalFlags(command, config);
+  const agent = resolveSessionAgentInvocation(explicitAgentName, globalFlags, config);
+  const record = await findRoutedSessionOrThrow(
+    agent.agentCommand,
+    explicitAgentName,
+    globalFlags.agent,
+    agent.cwd,
+    resolveSessionNameFromFlags(flags, command),
+  );
+  const prompt = await readPromptInput(undefined, promptParts.join(" "), globalFlags.cwd);
+  const { trySteerOnRunningOwner } = await import("../session/queue/ipc.js");
+  const steered = await trySteerOnRunningOwner({
+    sessionId: record.acpxRecordId,
+    prompt,
+    verbose: globalFlags.verbose,
+  });
+  if (steered !== true) {
+    throw new AcpxOperationalError(
+      "No running turn to steer; nothing was sent. Send a prompt instead.",
+      { outputCode: "RUNTIME", detailCode: "ACP_TURN_NOT_ACTIVE", origin: "cli", retryable: false },
+    );
+  }
+  if (
+    !emitJsonResult(globalFlags.format, {
+      action: "steer_result",
+      acpxRecordId: record.acpxRecordId,
+      steered: true,
+    })
+  ) {
+    process.stdout.write("steered\n");
+  }
+}
+
 export async function handleSetMode(
   explicitAgentName: string | undefined,
   modeId: string,
@@ -487,16 +583,17 @@ export async function handleSetMode(
   config: ResolvedAcpxConfig,
 ): Promise<void> {
   const globalFlags = resolveGlobalFlags(command, config);
-  const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
+  const agent = resolveSessionAgentInvocation(explicitAgentName, globalFlags, config);
   const { setSessionMode } = await loadSessionModule();
   const record = await findRoutedSessionOrThrow(
     agent.agentCommand,
-    agent.agentName,
+    explicitAgentName,
+    globalFlags.agent,
     agent.cwd,
     resolveSessionNameFromFlags(flags, command),
   );
   const result = await setSessionMode({
-    ...sessionConnectionOptions(globalFlags, config),
+    ...sessionConnectionOptions(globalFlags, config, agent),
     sessionId: record.acpxRecordId,
     modeId,
   });
@@ -518,16 +615,17 @@ export async function handleSetModel(
   config: ResolvedAcpxConfig,
 ): Promise<void> {
   const globalFlags = resolveGlobalFlags(command, config);
-  const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
+  const agent = resolveSessionAgentInvocation(explicitAgentName, globalFlags, config);
   const { setSessionModel } = await loadSessionModule();
   const record = await findRoutedSessionOrThrow(
     agent.agentCommand,
-    agent.agentName,
+    explicitAgentName,
+    globalFlags.agent,
     agent.cwd,
     resolveSessionNameFromFlags(flags, command),
   );
   const result = await setSessionModel({
-    ...sessionConnectionOptions(globalFlags, config),
+    ...sessionConnectionOptions(globalFlags, config, agent),
     sessionId: record.acpxRecordId,
     modelId,
   });
@@ -550,25 +648,39 @@ export async function handleSetConfigOption(
   config: ResolvedAcpxConfig,
 ): Promise<void> {
   const globalFlags = resolveGlobalFlags(command, config);
-  const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
+  const agent = resolveSessionAgentInvocation(explicitAgentName, globalFlags, config);
   if (configId === "model") {
-    await handleSetModel(explicitAgentName, value, flags, command, config);
+    // The shorthand is a model selector, not an opaque config value, so it keeps
+    // the trimming model selection has always tolerated.
+    await handleSetModel(explicitAgentName, value.trim(), flags, command, config);
     return;
   }
   const resolvedConfigId = resolveCompatibleConfigId(agent, configId);
   const { setSessionConfigOption } = await loadSessionModule();
   const record = await findRoutedSessionOrThrow(
     agent.agentCommand,
-    agent.agentName,
+    explicitAgentName,
+    globalFlags.agent,
     agent.cwd,
     resolveSessionNameFromFlags(flags, command),
   );
+  // A model-category control under another id ("llm") is a model selector too.
+  // Trimming before dispatch when the stored catalog names it covers an owner
+  // from an older build; otherwise whoever dispatches trims it once from the
+  // model metadata it holds. Any other value travels exactly as typed.
+  const sentValue =
+    advertisedModelState(record.acpx)?.configId === resolvedConfigId ? value.trim() : value;
   const result = await setSessionConfigOption({
-    ...sessionConnectionOptions(globalFlags, config),
+    ...sessionConnectionOptions(globalFlags, config, agent),
     sessionId: record.acpxRecordId,
     configId: resolvedConfigId,
-    value,
+    value: sentValue,
+    normalizeModelSelector: true,
   });
+  const appliedValue =
+    modelStateFromConfigOptions(result.response.configOptions)?.configId === resolvedConfigId
+      ? sentValue.trim()
+      : sentValue;
 
   if (globalFlags.verbose && result.loadError) {
     process.stderr.write(
@@ -576,7 +688,7 @@ export async function handleSetConfigOption(
     );
   }
 
-  printSetConfigOptionResultByFormat(configId, value, result, globalFlags.format);
+  printSetConfigOptionResultByFormat(configId, appliedValue, result, globalFlags.format);
 }
 
 async function tryListAgentSessions(
@@ -590,7 +702,7 @@ async function tryListAgentSessions(
   const { listAgentSessions } = await loadSessionModule();
   try {
     return await listAgentSessions({
-      ...sessionConnectionOptions(globalFlags, config),
+      ...sessionConnectionOptions(globalFlags, config, agent),
       agentCommand: agent.agentCommand,
       agentArgv: agent.agentArgv,
       cwd: agent.cwd,
@@ -664,7 +776,7 @@ export async function handleSessionsClose(
   });
 
   if (!record) {
-    throw new Error(missingScopedSessionMessage(agent, sessionName));
+    throw new SessionResolutionError(missingScopedSessionMessage(agent, sessionName));
   }
 
   const closed = await closeSession(record.acpxRecordId);
@@ -680,7 +792,7 @@ export async function handleSessionsNew(
   const globalFlags = resolveGlobalFlags(command, config);
   const permissionMode = resolvePermissionMode(globalFlags, config.defaultPermissions);
   const permissionPolicy = await resolvePermissionPolicyFromFlags(globalFlags);
-  const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
+  const agent = resolveSessionAgentInvocation(explicitAgentName, globalFlags, config);
   const [{ createSession, closeSession }, { printCreatedSessionBanner, printNewSessionByFormat }] =
     await Promise.all([loadSessionModule(), loadOutputRenderModule()]);
 
@@ -712,7 +824,12 @@ export async function handleSessionsNew(
     }
   }
 
-  printCreatedSessionBanner(created, agent.agentName, globalFlags.format, globalFlags.jsonStrict);
+  printCreatedSessionBanner(
+    created,
+    agentLabel(agent, globalFlags),
+    globalFlags.format,
+    globalFlags.jsonStrict,
+  );
 
   if (globalFlags.verbose) {
     const scope = flags.name ? `named session "${flags.name}"` : "cwd session";
@@ -731,7 +848,7 @@ export async function handleSessionsEnsure(
   const globalFlags = resolveGlobalFlags(command, config);
   const permissionMode = resolvePermissionMode(globalFlags, config.defaultPermissions);
   const permissionPolicy = await resolvePermissionPolicyFromFlags(globalFlags);
-  const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
+  const agent = resolveSessionAgentInvocation(explicitAgentName, globalFlags, config);
   const [{ ensureSession }, { printCreatedSessionBanner, printEnsuredSessionByFormat }] =
     await Promise.all([loadSessionModule(), loadOutputRenderModule()]);
   const result = await ensureSession(
@@ -748,7 +865,7 @@ export async function handleSessionsEnsure(
   if (result.created) {
     printCreatedSessionBanner(
       result.record,
-      agent.agentName,
+      agentLabel(agent, globalFlags),
       globalFlags.format,
       globalFlags.jsonStrict,
     );
@@ -955,7 +1072,7 @@ export async function handleSessionsWatch(
   const record =
     (await findSession(scope)) ?? (await findSession({ ...scope, includeClosed: true }));
   if (!record) {
-    throw new Error(missingScopedSessionMessage(agent, sessionName));
+    throw new SessionResolutionError(missingScopedSessionMessage(agent, sessionName));
   }
   const { runSessionWatch } = await import("./session-watch.js");
   await runSessionWatch(record, {
