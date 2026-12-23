@@ -1,4 +1,5 @@
-import type { SessionConfigOption } from "@agentclientprotocol/sdk";
+import { isDeepStrictEqual } from "node:util";
+import type { SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
 import type { AcpClient } from "../../acp/client.js";
 import {
   extractAcpError,
@@ -11,6 +12,7 @@ import {
   resolveRequestedConfigOption,
   type SessionModelState,
 } from "../../acp/model-support.js";
+import { isOpenClawAcpAgent } from "../../acp/openclaw-session.js";
 import {
   assertControlAuthority,
   InterruptedError,
@@ -37,6 +39,7 @@ import {
   getDesiredConfigOptions,
   getDesiredModeId,
   getDesiredModelId,
+  normalizeModeId,
   syncAdvertisedModelState,
 } from "../../session/mode-preference.js";
 import {
@@ -93,6 +96,8 @@ export type ConnectAndLoadSessionOptions = {
   activeController: ConnectedSessionController;
   onClientAvailable?: (controller: ConnectedSessionController) => void;
   onConnectedRecord?: (record: SessionRecord) => void;
+  /** Runs without an ID when replacement starts, then with the ID before its metadata is applied. */
+  onSessionReplacement?: (sessionId?: string) => void;
   onSessionIdResolved?: (sessionId: string) => void;
 };
 
@@ -179,11 +184,44 @@ function makeSessionResumeRequiredError(params: {
   );
 }
 
+/**
+ * A fresh session always receives the saved mode. A loaded or resumed session
+ * keeps the mode it reports unless it dropped the explicit choice: it reports
+ * another mode while the last mode seen before reconnect was that choice, or
+ * no mode was seen. A mode the agent switched to on its own is kept.
+ */
+function resolveModeToReplay(params: {
+  desiredModeId: string | undefined;
+  createdFreshSession: boolean;
+  reportedModeId: string | undefined;
+  originalAcpx: SessionRecord["acpx"];
+}): string | undefined {
+  const { desiredModeId, reportedModeId } = params;
+  if (!desiredModeId || params.createdFreshSession) {
+    return desiredModeId;
+  }
+  if (reportedModeId === undefined || reportedModeId === desiredModeId) {
+    return undefined;
+  }
+  const observedModeId = normalizeModeId(params.originalAcpx?.current_mode_id);
+  return observedModeId === undefined || observedModeId === desiredModeId
+    ? desiredModeId
+    : undefined;
+}
+
+function modeReplayMetadataSnapshot(record: SessionRecord) {
+  return {
+    models: advertisedModelState(record.acpx),
+    configOptions: record.acpx?.config_options,
+  };
+}
+
 async function replayDesiredMode(params: {
   client: AcpClient;
   record: SessionRecord;
   sessionId: string;
   desiredModeId: string | undefined;
+  createdFreshSession: boolean;
   replay: ReplayState;
   previousSessionId: string;
   timeoutMs?: number;
@@ -193,26 +231,33 @@ async function replayDesiredMode(params: {
     return undefined;
   }
 
+  const before = modeReplayMetadataSnapshot(params.record);
   try {
     await withTimeout(
       params.client.setSessionMode(params.sessionId, params.desiredModeId, params.replay.authority),
       params.timeoutMs,
     );
     params.replay.acknowledged = true;
+    params.record.acpx = { ...params.record.acpx, current_mode_id: params.desiredModeId };
     if (params.verbose) {
       process.stderr.write(
-        `[acpx] replayed desired mode ${params.desiredModeId} on fresh ACP session ${params.sessionId} (previous ${params.previousSessionId})\n`,
+        `[acpx] replayed desired mode ${params.desiredModeId} on ACP session ${params.sessionId} (previous ${params.previousSessionId})\n`,
       );
+    }
+    const after = modeReplayMetadataSnapshot(params.record);
+    // A loaded session keeps its load metadata unless the mode change sent new metadata.
+    if (!params.createdFreshSession && isDeepStrictEqual(before, after)) {
+      return undefined;
     }
     // A received mode update may remove models; an absent catalog is authoritative.
     return {
-      models: advertisedModelState(params.record.acpx),
-      configOptionsPresent: params.record.acpx?.config_options !== undefined,
+      models: after.models,
+      configOptionsPresent: after.configOptions !== undefined,
     };
   } catch (error) {
     rethrowAuthorityFailure(params.replay, error);
     throw new SessionModeReplayError(
-      `Failed to replay saved session mode ${params.desiredModeId} on fresh ACP session ${params.sessionId}: ${formatErrorMessage(error)}`,
+      `Failed to replay saved session mode ${params.desiredModeId} on ACP session ${params.sessionId}: ${formatErrorMessage(error)}`,
       {
         cause: error instanceof Error ? error : undefined,
         retryable: true,
@@ -334,6 +379,16 @@ type PreferenceReplayResult = {
   };
 };
 
+function configReplayFailureMessage(
+  configId: string,
+  value: string,
+  sessionId: string,
+  error: unknown,
+): string {
+  const reason = formatErrorMessage(error).trimEnd();
+  return `Failed to replay saved session config option ${configId} = ${JSON.stringify(value)} on ACP session ${sessionId}: ${reason.endsWith(".") ? reason.slice(0, -1) : reason}. If the agent no longer accepts this saved value, every reconnect fails the same way until you replace it: set ${configId} to a value the agent advertises, or start a new session.`;
+}
+
 async function replayDesiredConfigOptions(params: {
   client: AcpClient;
   record: SessionRecord;
@@ -402,7 +457,7 @@ async function replayDesiredConfigOptions(params: {
     } catch (error) {
       rethrowAuthorityFailure(params.replay, error);
       throw new SessionConfigOptionReplayError(
-        `Failed to replay saved session config option ${configId} on ACP session ${params.sessionId}: ${formatErrorMessage(error)}`,
+        configReplayFailureMessage(configId, value, params.sessionId, error),
         {
           cause: error instanceof Error ? error : undefined,
           retryable: true,
@@ -470,6 +525,7 @@ export async function connectAndLoadSession(
     authority: options.authority,
     promptRecorded: options.promptRecorded,
     strictResume: options.strictResume,
+    onSessionReplacement: options.onSessionReplacement,
   });
   const {
     resumed,
@@ -500,6 +556,7 @@ export async function connectAndLoadSession(
     originalAgentSessionId,
     originalAcpx,
     desiredModeId,
+    reportedModeId: loadState.reportedModeId,
     desiredModelId,
     desiredConfigOptions,
     sessionModels,
@@ -672,6 +729,7 @@ type ReplaySessionPreferencesOptions = {
   originalAgentSessionId: string | undefined;
   originalAcpx: SessionRecord["acpx"];
   desiredModeId: string | undefined;
+  reportedModeId: string | undefined;
   desiredModelId: string | undefined;
   desiredConfigOptions: Record<string, string>;
   sessionModels: import("../../acp/client.js").SessionLoadResult["models"];
@@ -701,7 +759,8 @@ async function replaySessionPreferences(
       client: params.client,
       record: params.record,
       sessionId: params.sessionId,
-      desiredModeId: params.createdFreshSession ? params.desiredModeId : undefined,
+      desiredModeId: resolveModeToReplay(params),
+      createdFreshSession: params.createdFreshSession,
       replay,
       previousSessionId: params.originalSessionId,
       timeoutMs: params.timeoutMs,
@@ -747,7 +806,7 @@ async function replaySessionPreferences(
   }
 
   params.record.acpSessionId = params.sessionId;
-  reconcileAgentSessionId(params.record, params.pendingAgentSessionId);
+  params.record.agentSessionId = params.pendingAgentSessionId;
   return { modelReplay, configReplay, modeMetadata };
 }
 
@@ -759,7 +818,7 @@ function settleFailedReplay(
   if (replay.isAuthorityFailure(error) && replay.acknowledged) {
     // Earlier replies already changed the agent; retain their accepted state.
     params.record.acpSessionId = params.sessionId;
-    reconcileAgentSessionId(params.record, params.pendingAgentSessionId);
+    params.record.agentSessionId = params.pendingAgentSessionId;
   } else {
     restoreOriginalSessionState({
       record: params.record,
@@ -776,6 +835,8 @@ type RuntimeSessionLoadState = {
   sessionModels: import("../../acp/client.js").SessionLoadResult["models"];
   configOptionsPresent: boolean;
   legacyModelMetadataPresent: boolean;
+  /** Mode reported by a load or resume response. */
+  reportedModeId?: string;
   resumed: boolean;
   createdFreshSession: boolean;
   loadError?: string;
@@ -790,6 +851,7 @@ async function loadOrCreateRuntimeSession(params: {
   timeoutMs?: number;
   authority?: AcpControlAuthority;
   promptRecorded?: boolean;
+  onSessionReplacement?: (sessionId?: string) => void;
 }): Promise<RuntimeSessionLoadState> {
   if (params.reusingLoadedSession) {
     return {
@@ -801,6 +863,16 @@ async function loadOrCreateRuntimeSession(params: {
       resumed: true,
       createdFreshSession: false,
     };
+  }
+
+  if (
+    isOpenClawAcpAgent(
+      params.record.agentCommand,
+      params.record.agentArgv,
+      params.client.initializeResult?.agentInfo?.name,
+    )
+  ) {
+    return await loadRuntimeSession({ ...params, sameSessionOnly: true, strictResume: true }, true);
   }
 
   if (params.client.supportsResumeSession()) {
@@ -823,6 +895,7 @@ async function loadOrCreateRuntimeSession(params: {
     params.record,
     params.timeoutMs,
     params.authority,
+    params.onSessionReplacement,
   );
 }
 
@@ -835,6 +908,7 @@ async function loadRuntimeSession(
     timeoutMs?: number;
     authority?: AcpControlAuthority;
     promptRecorded?: boolean;
+    onSessionReplacement?: (sessionId?: string) => void;
   },
   resume: boolean,
 ): Promise<RuntimeSessionLoadState> {
@@ -860,6 +934,7 @@ async function loadRuntimeSession(
       sessionModels: loadResult.models,
       configOptionsPresent: loadResult.configOptionsPresent,
       legacyModelMetadataPresent: loadResult.legacyModelMetadataPresent,
+      reportedModeId: loadResult.currentModeId,
       resumed: true,
       createdFreshSession: false,
     };
@@ -885,6 +960,7 @@ async function recoverRuntimeSessionLoadFailure(
     timeoutMs?: number;
     authority?: AcpControlAuthority;
     promptRecorded?: boolean;
+    onSessionReplacement?: (sessionId?: string) => void;
   },
   error: unknown,
 ): Promise<RuntimeSessionLoadState> {
@@ -905,6 +981,7 @@ async function recoverRuntimeSessionLoadFailure(
       params.record,
       params.timeoutMs,
       params.authority,
+      params.onSessionReplacement,
     )),
     loadError,
   };
@@ -925,10 +1002,11 @@ function canRecoverLoadWithFreshSession(
   if (!params.sameSessionOnly) {
     return shouldFallbackToNewSession(error, params.record);
   }
-  // An internal load error alone cannot prove that earlier remote context is empty.
+  // A load error alone cannot prove that earlier remote context is empty.
+  const code = extractAcpError(error)?.code;
   return (
     isUnpromptedNewSession(params.record, params.promptRecorded) &&
-    extractAcpError(error)?.code === -32603
+    (code === -32603 || code === -32002)
   );
 }
 
@@ -948,8 +1026,11 @@ async function createFreshRuntimeSession(
   record: SessionRecord,
   timeoutMs: number | undefined,
   authority?: AcpControlAuthority,
+  onSessionReplacement?: (sessionId?: string) => void,
 ): Promise<RuntimeSessionLoadState> {
+  onSessionReplacement?.();
   const createdSession = await withTimeout(client.createSession(record.cwd, authority), timeoutMs);
+  onSessionReplacement?.(createdSession.sessionId);
   record.acpx = { ...record.acpx, session_origin: "new" };
   applyConfigOptionsToRecord(record, createdSession);
   return {

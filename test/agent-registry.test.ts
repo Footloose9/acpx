@@ -132,8 +132,8 @@ test("grok-build built-in runs the Grok Build ACP entrypoint", () => {
 });
 
 test("mux built-in runs the coder/mux ACP stdio bridge through npx", () => {
-  assert.equal(AGENT_REGISTRY.mux, "npx -y --package=mux@^0.28.0 -- mux acp");
-  assert.equal(resolveAgentCommand("mux"), "npx -y --package=mux@^0.28.0 -- mux acp");
+  assert.equal(AGENT_REGISTRY.mux, "npx -y --package=mux@^0.32.5 -- mux acp");
+  assert.equal(resolveAgentCommand("mux"), "npx -y --package=mux@^0.32.5 -- mux acp");
 });
 
 test("octomind built-in launches the coding specialist over ACP", () => {
@@ -146,6 +146,12 @@ test("pool built-in runs the Poolside ACP entrypoint", () => {
   assert.equal(AGENT_REGISTRY.pool, "pool acp");
   assert.deepEqual(AGENT_ARGV_REGISTRY.pool, ["pool", "acp"]);
   assert.equal(resolveAgentCommand("pool"), "pool acp");
+});
+
+test("vibe uses the dedicated Mistral Vibe ACP executable without arguments", () => {
+  assert.deepEqual(AGENT_ARGV_REGISTRY.vibe, ["vibe-acp"]);
+  assert.equal(resolveAgentCommand("vibe"), "vibe-acp");
+  assert.equal(resolveAgentCommand("vibe", { vibe: "vibe" }), "vibe");
 });
 
 test("zeroclaw built-in launches the native ZeroClaw ACP server", () => {
@@ -189,6 +195,7 @@ test("listBuiltInAgents preserves the required example prefix and alphabetical t
     "qoder",
     "qwen",
     "trae",
+    "vibe",
     "zeroclaw",
   ]);
 });
@@ -198,20 +205,20 @@ test("default agent is codex", () => {
 });
 
 test("claude built-in uses the current ACP adapter package range", () => {
-  assert.equal(BUILT_IN_AGENT_PACKAGES.claude.packageRange, "^0.95.0");
+  assert.equal(BUILT_IN_AGENT_PACKAGES.claude.packageRange, "^0.100.0");
   assert.equal(
     AGENT_REGISTRY.claude,
-    "npx -y --package=@agentclientprotocol/claude-agent-acp@^0.95.0 -- claude-agent-acp",
+    "npx -y --package=@agentclientprotocol/claude-agent-acp@^0.100.0 -- claude-agent-acp",
   );
 });
 
 test("npm-backed built-ins use current adapter package ranges", () => {
-  assert.equal(BUILT_IN_AGENT_PACKAGES.codex.packageRange, "^1.1.5");
+  assert.equal(BUILT_IN_AGENT_PACKAGES.codex.packageRange, "^2.14.1");
   assert.equal(
     AGENT_REGISTRY.codex,
-    "npx -y --package=@agentclientprotocol/codex-acp@^1.1.5 -- codex-acp",
+    "npx -y --package=@agentclientprotocol/codex-acp@^2.14.1 -- codex-acp",
   );
-  assert.equal(AGENT_REGISTRY.pi, "npx --package=pi-acp@^0.0.33 -- pi-acp");
+  assert.equal(AGENT_REGISTRY.pi, "npx --package=pi-acp@^0.0.36 -- pi-acp");
 });
 
 test("resolveInstalledBuiltInAgentLaunch uses a locally installed adapter when available", (t) => {
@@ -312,17 +319,17 @@ test("built-in npx fallbacks name the adapter package and binary when the npm br
     Object.entries(AGENT_ARGV_REGISTRY).filter(([, argv]) => argv[0] === "npx"),
   );
   assert.deepEqual(npxFallbacks, {
-    pi: ["npx", "--package=pi-acp@^0.0.33", "--", "pi-acp"],
-    codex: ["npx", "-y", "--package=@agentclientprotocol/codex-acp@^1.1.5", "--", "codex-acp"],
+    pi: ["npx", "--package=pi-acp@^0.0.36", "--", "pi-acp"],
+    codex: ["npx", "-y", "--package=@agentclientprotocol/codex-acp@^2.14.1", "--", "codex-acp"],
     claude: [
       "npx",
       "-y",
-      "--package=@agentclientprotocol/claude-agent-acp@^0.95.0",
+      "--package=@agentclientprotocol/claude-agent-acp@^0.100.0",
       "--",
       "claude-agent-acp",
     ],
     kilocode: ["npx", "-y", "--package=@kilocode/cli", "--", "kilo", "acp"],
-    mux: ["npx", "-y", "--package=mux@^0.28.0", "--", "mux", "acp"],
+    mux: ["npx", "-y", "--package=mux@^0.32.5", "--", "mux", "acp"],
     opencode: ["npx", "-y", "--package=opencode-ai", "--", "opencode", "acp"],
   });
 });
@@ -330,8 +337,8 @@ test("built-in npx fallbacks name the adapter package and binary when the npm br
 test("resolveBuiltInAgentLaunch accepts the previous positional npx defaults", () => {
   const npmCliPath = path.join(os.tmpdir(), "acpx-test-positional-npm-cli.js");
   for (const [name, previousCommand] of [
-    ["codex", "npx -y @agentclientprotocol/codex-acp@^1.1.5"],
-    ["claude", "npx -y @agentclientprotocol/claude-agent-acp@^0.95.0"],
+    ["codex", "npx -y @agentclientprotocol/codex-acp@^2.14.1"],
+    ["claude", "npx -y @agentclientprotocol/claude-agent-acp@^0.100.0"],
   ] as const) {
     const launch = resolveBuiltInAgentLaunch(previousCommand, {
       execPath: "/tmp/node",
@@ -462,7 +469,7 @@ test("public inspection refreshes plugin-local adapter readiness when its entryp
   const bin = path.join(temp, "adapter.js");
   fs.writeFileSync(
     path.join(temp, "package.json"),
-    JSON.stringify({ name: "pi-acp", version: "0.0.33", bin: { "pi-acp": "adapter.js" } }),
+    JSON.stringify({ name: "pi-acp", version: "0.0.36", bin: { "pi-acp": "adapter.js" } }),
   );
   fs.writeFileSync(bin, "");
   const registry = createAgentRegistry({

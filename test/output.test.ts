@@ -121,6 +121,36 @@ const malformedUpdates = [
     sessionUpdate: "plan",
     entries,
   })),
+  { sessionUpdate: "compaction_update" },
+  { sessionUpdate: "compaction_update", compactionId: "c1" },
+  { sessionUpdate: "compaction_update", compactionId: "", status: "completed" },
+  { sessionUpdate: "compaction_update", compactionId: "c1", status: 1 },
+  { sessionUpdate: "compaction_update", compactionId: "c1", status: "failed", error: 42 },
+  {
+    sessionUpdate: "compaction_update",
+    compactionId: "c1",
+    status: "failed",
+    error: { message: "x" },
+  },
+  { sessionUpdate: "compaction_update", compactionId: "c1", status: "completed", summary: "oops" },
+  {
+    sessionUpdate: "compaction_summary_chunk",
+    compactionId: "c1",
+    content: { type: "text", text: 1 },
+  },
+  { sessionUpdate: "compaction_summary_chunk", compactionId: "c1" },
+  {
+    sessionUpdate: "compaction_summary_chunk",
+    compactionId: "",
+    content: { type: "text", text: "x" },
+  },
+  {
+    sessionUpdate: "compaction_summary_chunk",
+    compactionId: "   ",
+    content: { type: "text", text: "x" },
+  },
+  { sessionUpdate: "compaction_update", compactionId: "   ", status: "in_progress" },
+  { sessionUpdate: "compaction_update", compactionId: "c1", status: "   " },
 ];
 
 test("extractSessionUpdateNotification rejects malformed chunks and plans", () => {
@@ -139,6 +169,12 @@ test("extractSessionUpdateNotification preserves nontext chunks, empty plans, an
     },
     { sessionUpdate: "plan", entries: [] },
     { sessionUpdate: "vendor_update", value: 1 },
+    { sessionUpdate: "compaction_update", compactionId: "c1", status: "in_progress" },
+    {
+      sessionUpdate: "compaction_summary_chunk",
+      compactionId: "c1",
+      content: { type: "text", text: "x" },
+    },
   ]) {
     assert.deepEqual(
       extractSessionUpdateNotification(sessionUpdate(update) as never)?.update,
@@ -547,6 +583,22 @@ test("text and quiet formatters prefer nonempty ACP details then provider messag
   }
 });
 
+test("config replay failures render the acpx message instead of the agent's details", () => {
+  const message =
+    'Failed to replay saved session config option effort = "xhigh" on ACP session s: Agent rejected session/set_config_option: Invalid params.';
+  for (const format of ["text", "quiet"] as const) {
+    const writer = new CaptureWriter();
+    const formatter = createOutputFormatter(format, { stdout: writer, stderr: writer });
+    formatter.onError({
+      code: "RUNTIME",
+      detailCode: "SESSION_CONFIG_OPTION_REPLAY_FAILED",
+      message,
+      acp: { code: -32603, message: "Internal error", data: { details: "Invalid params" } },
+    });
+    assert.ok(writer.toString().includes(message), `${format}: ${writer.toString()}`);
+  }
+});
+
 test("text remediation hints cover missing session and ACP runtime failures", () => {
   assert.deepEqual(getTextErrorRemediationHints({ code: "NO_SESSION", message: "No session" }), [
     "hint: the saved ACP session is missing or stale; start a fresh session with `acpx <agent> sessions new`, then retry.",
@@ -568,6 +620,18 @@ test("text remediation hints cover missing session and ACP runtime failures", ()
     }),
     [
       "hint: the provider appears rate-limited; retry later, switch model, or check provider quota/billing.",
+    ],
+  );
+  assert.deepEqual(
+    getTextErrorRemediationHints({
+      code: "RUNTIME",
+      detailCode: "SESSION_CONFIG_OPTION_REPLAY_FAILED",
+      message:
+        'Failed to replay saved session config option llm = "old-model" on ACP session s: Cannot apply --model "old-model": the ACP agent did not advertise that model.',
+      origin: "acp",
+    }),
+    [
+      "hint: if the agent no longer accepts the saved value, replace it with `acpx <agent> [-s <name>] set <key> <value>` using an advertised value; no command clears one saved selection, so start a fresh session with `acpx <agent> sessions new [--name <name>]` to drop it.",
     ],
   );
   assert.deepEqual(
@@ -1241,3 +1305,137 @@ for (const readDirection of ["inbound", undefined] as const) {
     );
   });
 }
+
+test("text formatter renders compaction lifecycle from ACP updates", () => {
+  const writer = new CaptureWriter();
+  const formatter = createOutputFormatter("text", { stdout: writer });
+
+  formatter.onAcpMessage(
+    sessionUpdate({
+      sessionUpdate: "compaction_update",
+      compactionId: "c1",
+      status: "in_progress",
+    }) as never,
+  );
+  formatter.onAcpMessage(
+    sessionUpdate({
+      sessionUpdate: "compaction_summary_chunk",
+      compactionId: "c1",
+      content: { type: "text", text: "summary text" },
+    }) as never,
+  );
+  formatter.onAcpMessage(
+    sessionUpdate({
+      sessionUpdate: "compaction_update",
+      compactionId: "c1",
+      status: "failed",
+      error: "provider timed out",
+    }) as never,
+  );
+  formatter.onAcpMessage(doneResult("end_turn") as never);
+
+  const output = writer.toString();
+  assert.match(output, /\[compaction\] in_progress/);
+  assert.match(output, /summary text/);
+  assert.match(output, /\[compaction\] failed: provider timed out/);
+});
+
+test("text formatter labels first-seen compaction summary chunks", () => {
+  const writer = new CaptureWriter();
+  const formatter = createOutputFormatter("text", { stdout: writer });
+
+  formatter.onAcpMessage(messageChunk("agent reply") as never);
+  formatter.onAcpMessage(
+    sessionUpdate({
+      sessionUpdate: "compaction_summary_chunk",
+      compactionId: "c2",
+      content: { type: "text", text: "condensed history" },
+    }) as never,
+  );
+  formatter.onAcpMessage(
+    sessionUpdate({
+      sessionUpdate: "compaction_summary_chunk",
+      compactionId: "c2",
+      content: { type: "text", text: " continued" },
+    }) as never,
+  );
+  formatter.onAcpMessage(doneResult("end_turn") as never);
+
+  const output = writer.toString();
+  // The header lands on its own section, not glued to the agent reply.
+  assert.match(output, /agent reply\n\n\[compaction\] summary\ncondensed history continued/);
+  assert.doesNotMatch(output, /in_progress/);
+  assert.equal((output.match(/\[compaction\]/g) ?? []).length, 1);
+});
+
+test("text formatter separates compaction summaries from assistant text", () => {
+  const writer = new CaptureWriter();
+  const formatter = createOutputFormatter("text", { stdout: writer });
+  const chunk = (text: string) =>
+    sessionUpdate({
+      sessionUpdate: "compaction_summary_chunk",
+      compactionId: "c1",
+      content: { type: "text", text },
+    }) as never;
+
+  formatter.onAcpMessage(
+    sessionUpdate({
+      sessionUpdate: "compaction_update",
+      compactionId: "c1",
+      status: "in_progress",
+    }) as never,
+  );
+  formatter.onAcpMessage(chunk("Retained "));
+  formatter.onAcpMessage(chunk("context"));
+  formatter.onAcpMessage(messageChunk("Checking") as never);
+  formatter.onAcpMessage(chunk("More"));
+  formatter.onAcpMessage(messageChunk("Done") as never);
+  formatter.onAcpMessage(doneResult("end_turn") as never);
+
+  assert.match(
+    writer.toString(),
+    /\[compaction\] in_progress\nRetained context\n\nChecking\n\n\[compaction\] summary\nMore\n\nDone/,
+  );
+});
+
+test("text formatter appends summary chunks to a summary supplied on an update", () => {
+  const writer = new CaptureWriter();
+  const formatter = createOutputFormatter("text", { stdout: writer });
+
+  formatter.onAcpMessage(
+    sessionUpdate({
+      sessionUpdate: "compaction_update",
+      compactionId: "c4",
+      status: "in_progress",
+      summary: [{ type: "text", text: "Retain" }],
+    }) as never,
+  );
+  formatter.onAcpMessage(
+    sessionUpdate({
+      sessionUpdate: "compaction_summary_chunk",
+      compactionId: "c4",
+      content: { type: "text", text: "ed context" },
+    }) as never,
+  );
+  formatter.onAcpMessage(messageChunk("Done") as never);
+  formatter.onAcpMessage(doneResult("end_turn") as never);
+
+  assert.match(writer.toString(), /\[compaction\] in_progress\nRetained context\n\nDone/);
+});
+
+test("text formatter renders a summary supplied on a compaction update", () => {
+  const writer = new CaptureWriter();
+  const formatter = createOutputFormatter("text", { stdout: writer });
+
+  formatter.onAcpMessage(
+    sessionUpdate({
+      sessionUpdate: "compaction_update",
+      compactionId: "c3",
+      status: "completed",
+      summary: [{ type: "text", text: "Retained context" }],
+    }) as never,
+  );
+  formatter.onAcpMessage(doneResult("end_turn") as never);
+
+  assert.match(writer.toString(), /\[compaction\] completed\nRetained context/);
+});

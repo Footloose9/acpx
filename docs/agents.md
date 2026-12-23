@@ -9,7 +9,7 @@ The default agent for top-level commands like `acpx exec â€¦` and `acpx prompt â
 
 ## Built-in registry
 
-These 30 launch profiles identify supported ACP entry points. Follow each agent guide for installation, authentication, and capability limits. Ante is experimental and cannot reopen sessions after disconnect.
+These launch profiles identify supported ACP entry points. Follow each agent guide for installation, authentication, and capability limits. Ante is experimental and cannot reopen sessions after disconnect.
 
 |                                                         | Agent                                                                                    | Profile            | Adapter command                                                              |
 | ------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------ | ---------------------------------------------------------------------------- |
@@ -37,11 +37,12 @@ These 30 launch profiles identify supported ACP entry points. Follow each agent 
 | ![MCode](assets/agents/mcode.png)                       | [MCode](https://github.com/openclaw/acpx/blob/main/agents/MCode.md)                      | `mcode`            | `mcode acp`                                                                  |
 | ![Mux](assets/agents/mux.png)                           | [Mux](https://github.com/openclaw/acpx/blob/main/agents/Mux.md)                          | `mux`              | `npx -y --package=mux -- mux acp` via an ACPX-owned npm range                |
 | ![Octomind](assets/agents/octomind.png)                 | [Octomind](https://github.com/openclaw/acpx/blob/main/agents/Octomind.md)                | `octomind`         | `octomind acp developer:general`                                             |
-| ![OpenCode](assets/agents/opencode.png)                 | [OpenCode](https://github.com/openclaw/acpx/blob/main/agents/OpenCode.md)                | `opencode`         | `npx -y --package=opencode-ai -- opencode acp`                               |
+| ![OpenCode](assets/agents/opencode.png)                 | [OpenCode](https://github.com/openclaw/acpx/blob/main/agents/OpenCode.md)                | `opencode`         | `opencode acp` if installed, else the `opencode-ai` npm package              |
 | ![Poolside](assets/agents/pool.png)                     | [Poolside](https://github.com/openclaw/acpx/blob/main/agents/Pool.md)                    | `pool`             | `pool acp`                                                                   |
 | ![Qoder](assets/agents/qoder.png)                       | [Qoder](https://github.com/openclaw/acpx/blob/main/agents/Qoder.md)                      | `qoder`            | `qodercli --acp`                                                             |
 | ![Qwen Code](assets/agents/qwen.png)                    | [Qwen Code](https://github.com/openclaw/acpx/blob/main/agents/Qwen.md)                   | `qwen`             | `qwen --acp`                                                                 |
 | ![Trae](assets/agents/trae.png)                         | [Trae](https://github.com/openclaw/acpx/blob/main/agents/Trae.md)                        | `trae`             | `traecli acp serve`                                                          |
+| ![Mistral Vibe](assets/agents/vibe.png)                 | [Mistral Vibe](https://github.com/openclaw/acpx/blob/main/agents/Vibe.md)                | `vibe`             | `vibe-acp`                                                                   |
 | ![ZeroClaw](assets/agents/zeroclaw.png)                 | [ZeroClaw](https://github.com/openclaw/acpx/blob/main/agents/ZeroClaw.md)                | `zeroclaw`         | `zeroclaw acp`                                                               |
 
 `factory-droid` and `factorydroid` also resolve to the built-in `droid` adapter.

@@ -43,7 +43,6 @@ Any network, device, filesystem, account, or external-state effect must be decla
 
 This record does not certify correctness, security, legal validity, interoperability, authority, or production readiness.
 
-
 ## Upstream synchronization record
 
 This fork is a contribution and synchronization workspace for
@@ -72,7 +71,6 @@ Pages deployment, or runtime effect. Qualification evidence remains in
 [Agent Conformance Lab PR #64](https://github.com/Footloose9/agent-conformance-lab/pull/64);
 the portfolio responsibility crosswalk is in
 [Hyperfabric Evolution PR #158](https://github.com/Footloose9/hyperfabric-evolution/pull/158).
-
 
 ## Current upstream revalidation
 

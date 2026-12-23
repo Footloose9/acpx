@@ -40,6 +40,32 @@ and reject browser sign-in with a clear setup error. Merely setting
 otherwise start interactive sign-in. Never commit or copy account tokens into
 project configuration.
 
+## Using the CLI's ACP server
+
+If your installed Antigravity CLI lists `acp` in `agy --help`, you can use that
+server through an explicit [custom agent override](../docs/custom-agents.md):
+
+```json
+{ "agents": { "antigravity": { "argv": ["agy", "acp"] } } }
+```
+
+The override uses the CLI's own sign-in and installation. It does not require
+the separate registry runtime/helper pair described above. Verify `agy acp`
+works in your environment before starting an acpx session, and create a new
+session when switching between the two servers; their native session identities
+are not interchangeable.
+
+Read the new session's advertised configuration before choosing a model or
+reasoning level. The CLI server may advertise a base model ID and a separate
+`thought_level` option instead of an effort-suffixed model ID. Use only the IDs
+and values it advertises.
+
+The CLI server identifies itself differently from the registry server (for
+example `Antigravity ACP Server`). The question handling below does not depend
+on that name. The CLI server asks `ask_question` questions through ACP form
+elicitation when the host advertises it; embedding hosts can answer them with a
+per-turn `onElicitation` callback.
+
 ## Sessions and models
 
 ```bash
@@ -53,13 +79,48 @@ advertised in the session configuration; do not infer them from another Google
 client or silently substitute an unavailable model. acpx uses its existing ACP
 session reconnect and model configuration support.
 
+## Appended system prompt
+
+When the server advertises `agentCapabilities._meta.antigravity.systemPrompt.append`
+at initialize, `--append-system-prompt` (or an embedded
+`systemPrompt: { append }` session option) is also sent as
+`_meta.antigravity.systemPrompt.append` on `session/new`, `session/load`, and
+`session/resume`. The text is saved with the session, so reconnects send the
+same text again. Passing a different append text to an existing session adds it
+beside the earlier one; create a new session to change it. Antigravity has no
+replacement slot, so it does not apply `--system-prompt`.
+
+## MCP servers
+
+The CLI's `agy acp` server accepts HTTP MCP servers without advertising
+`mcpCapabilities.http`. When a server advertises its `antigravity` capability
+metadata and leaves `mcpCapabilities.http` unset, acpx still sends configured
+`http` MCP servers. An explicit `http: false` is respected. Other unadvertised
+transports, such as `sse`, are skipped with a stderr warning.
+
 ## User questions
 
-Antigravity sends fixed-choice user questions through `session/request_permission`
+Antigravity can send fixed-choice user questions through `session/request_permission`
 with an `interaction_` tool-call ID. Their options represent answers, not tool
 approvals. acpx cancels these requests and reports that a user answer is required,
 including under `--approve-all` or an embedding host's permission handler.
-This also applies to existing custom launchers when the runtime identifies itself
-as `antigravity-acp`; it is not limited to the named shortcut.
+acpx recognizes them by the tool-call ID prefix, whatever name the server
+reports, so this also applies to custom launchers such as `agy acp`.
 Continue those conversations in a client supporting Antigravity questions.
 Ordinary tool permissions still follow acpx's permission policy.
+
+## Steering a running turn
+
+Check `getCapabilities({ handle })` before calling `steerTurn()`. The embedded
+runtime enables concurrent prompts only when the server identifies itself through
+Antigravity metadata or its version prefix and meets the verified version floor.
+Older standalone builds can report a connection error as ordinary reply text
+even when both prompts finish with `end_turn`. If `steer` is false, queue the
+follow-up for the next turn. An explicit `_session/steering` advertisement takes
+precedence over version detection.
+
+On supported builds, Antigravity applies the second prompt at the next reply
+boundary. Open permission and question requests stay open, and the turn settles
+after the last prompt. Antigravity reports usage on the last prompt's response.
+The CLI `steer` command requires `_session/steering`. Without it, the command
+exits with `ACP_STEERING_UNSUPPORTED` and leaves the running turn intact.

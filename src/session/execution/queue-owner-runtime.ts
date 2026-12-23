@@ -96,6 +96,7 @@ function createQueueOwnerSharedClient(
     mcpServers: options.mcpServers,
     permissionMode: options.permissionMode,
     nonInteractivePermissions: options.nonInteractivePermissions,
+    ...options.agentProcessEnvironment,
     authCredentials: options.authCredentials,
     authPolicy: options.authPolicy,
     fs: options.fs,
@@ -503,24 +504,33 @@ async function runQueueOwnerRuntime(
           await applyPendingCancel();
           return true;
         },
+        steerPrompt: async (prompt, requestId) =>
+          await turnController.requestSteer(prompt, requestId),
         closeSession: async (timeoutMs?: number) => await closeActiveBackendSession(timeoutMs),
         setSessionMode: async (modeId: string, timeoutMs?: number) => {
           await controls.run(
             (context, deadline) => context.setSessionMode(modeId, deadline),
             timeoutMs,
+            { replacingMode: true },
           );
         },
         setSessionModel: async (modelId: string, timeoutMs?: number) =>
           await controls.run(
             (context, deadline) => context.setSessionModel(modelId, deadline),
             timeoutMs,
-            { key: "model" },
+            { replacingConfigOption: { key: "model" } },
           ),
-        setSessionConfigOption: async (configId: string, value: string, timeoutMs?: number) => {
+        setSessionConfigOption: async (
+          configId: string,
+          value: string,
+          timeoutMs?: number,
+          normalizeModelSelector?: boolean,
+        ) => {
           return await controls.run(
-            (context, deadline) => context.setSessionConfigOption(configId, value, deadline),
+            (context, deadline) =>
+              context.setSessionConfigOption(configId, value, deadline, normalizeModelSelector),
             timeoutMs,
-            { key: configId },
+            { replacingConfigOption: { key: configId } },
           );
         },
       },
@@ -566,6 +576,7 @@ async function runQueueOwnerRuntime(
             verbose: options.verbose,
             mcpServers: options.mcpServers,
             nonInteractivePermissions: options.nonInteractivePermissions,
+            agentProcessEnvironment: options.agentProcessEnvironment,
             authCredentials: options.authCredentials,
             authPolicy: options.authPolicy,
             suppressSdkConsoleErrors: options.suppressSdkConsoleErrors,

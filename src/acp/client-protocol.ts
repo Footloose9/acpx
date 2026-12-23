@@ -1,4 +1,4 @@
-import type { ClientCapabilities } from "@agentclientprotocol/sdk";
+import type { ClientCapabilities } from "@agentclientprotocol/sdk/unstable";
 import type { AcpElicitationMode } from "../types.js";
 import { getAcpxVersion } from "../version.js";
 
@@ -35,6 +35,9 @@ export function resolveClientCapabilities(params: {
       writeTextFile: params.fs,
     },
     terminal: params.terminal,
+    session: {
+      compaction: {},
+    },
     ...(params.elicitationModes.length > 0
       ? {
           elicitation: {

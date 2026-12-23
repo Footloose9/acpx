@@ -7,10 +7,10 @@ import { resolveInstalledExecutable } from "./spawn-command-options.js";
 // Changing a range changes the built-in command saved in session records: add the
 // previous command to LEGACY_AGENT_COMMANDS in src/acp/builtin-command-migration.ts.
 const ACP_ADAPTER_PACKAGE_RANGES = {
-  pi: "^0.0.33",
-  codex: "^1.1.5",
-  claude: "^0.95.0",
-  mux: "^0.28.0",
+  pi: "^0.0.36",
+  codex: "^2.14.1",
+  claude: "^0.100.0",
+  mux: "^0.32.5",
 } as const;
 
 type BuiltInAgentPackageSpec = {
@@ -44,6 +44,8 @@ type AgentDefinition = {
   name: string;
   argv: string[];
   installedArgv?: string[];
+  // Launch installedArgv when its executable is on PATH; argv is the fallback.
+  preferInstalled?: boolean;
   requiredCommands?: string[];
   package?: Omit<BuiltInAgentPackageSpec, "fallbackCommand">;
   packageExecFallback?: boolean;
@@ -140,11 +142,13 @@ const AGENT_DEFINITIONS: Record<string, AgentDefinition> = {
     name: "OpenCode",
     argv: ["npx", "-y", "--package=opencode-ai", "--", "opencode", "acp"],
     installedArgv: ["opencode", "acp"],
+    preferInstalled: true,
   },
   pool: { name: "Poolside", argv: ["pool", "acp"] },
   qoder: { name: "Qoder", argv: ["qodercli", "--acp"] },
   qwen: { name: "Qwen Code", argv: ["qwen", "--acp"] },
   trae: { name: "Trae", argv: ["traecli", "acp", "serve"] },
+  vibe: { name: "Mistral Vibe", argv: ["vibe-acp"] },
   zeroclaw: { name: "ZeroClaw", argv: ["zeroclaw", "acp"] },
 };
 
@@ -515,6 +519,29 @@ export function resolveBuiltInAgentLaunch(
     resolveInstalledBuiltInAgentLaunch(agentCommand, options) ??
     resolvePackageExecBuiltInAgentLaunch(agentCommand, options)
   );
+}
+
+/**
+ * Returns the installed entrypoint for a built-in agent that prefers it over its
+ * package-exec default, when the effective argv is exactly that default and the
+ * installed executable resolves. Saved sessions identify built-ins by command
+ * text, so a command spelled exactly like the default is the built-in; any other
+ * argv, including a different package-exec form, is launched unchanged.
+ */
+export function resolvePreferredInstalledAgentCommand(
+  configured: { command: string; args: readonly string[] },
+  resolveExecutable: (command: string) => string | undefined,
+): { command: string; args: string[] } | undefined {
+  const configuredArgv = [configured.command, ...configured.args].join("\0");
+  const definition = Object.values(AGENT_DEFINITIONS).find(
+    (candidate) => candidate.preferInstalled && candidate.argv.join("\0") === configuredArgv,
+  );
+  if (!definition?.installedArgv) {
+    return undefined;
+  }
+  const [command, ...args] = definition.installedArgv;
+  const executable = resolveExecutable(command);
+  return executable ? { command: executable, args } : undefined;
 }
 
 export function listBuiltInAgents(overrides?: Record<string, unknown>): string[] {

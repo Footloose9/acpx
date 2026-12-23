@@ -27,6 +27,7 @@ type FindSessionByDirectoryWalkOptions = {
   cwd: string;
   name?: string;
   boundary?: string;
+  readOnly?: boolean;
 };
 
 function sessionFilePath(acpxRecordId: string): string {
@@ -225,7 +226,7 @@ export async function listSessionsForAgent(agentCommand: string): Promise<Sessio
 async function collectSessionRecords(agentCommand?: string): Promise<SessionRecord[]> {
   const scope = agentCommand === undefined ? undefined : agentScope(agentCommand);
   const records: SessionRecord[] = [];
-  for await (const record of sessionRecords()) {
+  for await (const record of sessionRecords(true)) {
     if (scope === undefined || scope.has(record.agentCommand)) {
       records.push(record);
     }
@@ -258,7 +259,7 @@ export async function findSessionByDirectoryWalk(
   const directories = walkDirectories(options);
   let match: SessionRecord | undefined;
   let distance = Infinity;
-  for await (const record of sessionRecords()) {
+  for await (const record of sessionRecords(options.readOnly)) {
     const candidateDistance = directories.get(record.cwd);
     if (
       candidateDistance !== undefined &&
@@ -311,6 +312,7 @@ export type PruneOptions = {
   olderThanMs?: number;
   includeHistory?: boolean;
   dryRun?: boolean;
+  sessionDir?: string;
 };
 
 export type PruneResult = {
@@ -338,25 +340,20 @@ export async function pruneSessions(options: PruneOptions = {}): Promise<PruneRe
     options.before ??
     (options.olderThanMs != null ? new Date(Date.now() - options.olderThanMs) : undefined);
 
-  const records = await loadPrunableRecords(cutoff, options.agentCommand);
+  const sessionDir = options.sessionDir ?? sessionBaseDir();
+  const records = await loadPrunableRecords(sessionDir, cutoff, options.agentCommand);
 
   if (options.dryRun) {
     return { pruned: records, bytesFreed: 0, dryRun: true };
   }
 
-  const sessionDir = sessionBaseDir();
   let bytesFreed = 0;
 
   // Read the directory once upfront so stream-file matching doesn't re-read
   // it for every session in the loop.
-  let dirEntries: string[] = [];
-  if (options.includeHistory) {
-    try {
-      dirEntries = await fs.readdir(sessionDir);
-    } catch {
-      // ignore
-    }
-  }
+  const dirEntries = options.includeHistory
+    ? await fs.readdir(sessionDir).catch((): string[] => [])
+    : [];
 
   for (const record of records) {
     bytesFreed += await pruneSessionFiles(
@@ -378,13 +375,14 @@ function isPruneCandidate(
 }
 
 async function loadPrunableRecords(
+  sessionDir: string,
   cutoff: Date | undefined,
   agentCommand: string | undefined,
 ): Promise<SessionRecord[]> {
   const records: SessionRecord[] = [];
   const cutoffIso = cutoff?.toISOString();
   const scope = agentCommand === undefined ? undefined : agentScope(agentCommand);
-  for await (const record of sessionRecords()) {
+  for await (const record of scanSessionRecords(sessionDir)) {
     if (isPruneCandidate(record, scope) && isBeforeCutoff(record, cutoffIso)) {
       records.push(record);
     }

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import type { AnyMessage, JsonRpcId } from "@agentclientprotocol/sdk";
+import type { AnyMessage, JsonRpcId } from "@agentclientprotocol/sdk/unstable";
 import { AcpClient } from "../src/acp/client.js";
 import {
   createAcpRuntime,
@@ -205,7 +205,7 @@ test("runtime combines exact request and session cancellation signals", async ()
     await new Promise<void>((resolve) => setTimeout(resolve, 30));
     await turn.cancel();
     for await (const event of turn.events) {
-      void event;
+      assert.ok(event.type);
     }
     await turn.result;
     assert.equal(await waitFor(() => turnSignalAborted), true);

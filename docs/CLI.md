@@ -27,6 +27,7 @@ acpx [global_options] compare <agent>... '<prompt_text>'
 acpx [global_options] compare <agent>... --file <path>
 acpx [global_options] flow run <file> [--input-json <json> | --input-file <path>] [--default-agent <name>] [--config-option <key=value>]
 acpx [global_options] cancel [-s <name>]
+acpx [global_options] steer [-s <name>] [text...]
 acpx [global_options] set-mode <mode> [-s <name>]
 acpx [global_options] set <key> <value> [-s <name>]
 acpx [global_options] status [-s <name>]
@@ -37,6 +38,7 @@ acpx [global_options] <agent> [prompt_options] [prompt_text...]
 acpx [global_options] <agent> prompt [prompt_options] [prompt_text...]
 acpx [global_options] <agent> exec [prompt_options] [prompt_text...]
 acpx [global_options] <agent> cancel [-s <name>]
+acpx [global_options] <agent> steer [-s <name>] [text...]
 acpx [global_options] <agent> set-mode <mode> [-s <name>]
 acpx [global_options] <agent> set <key> <value> [-s <name>]
 acpx [global_options] <agent> status [-s <name>]
@@ -45,6 +47,9 @@ acpx [global_options] <agent> sessions [list | new [--name <name>] | ensure [--n
 
 The global `--mcp-config <path>` option loads an external JSON file's `mcpServers` array for the
 invocation, replacing project/global MCP configuration. Relative paths resolve from `--cwd`.
+acpx always forwards stdio servers. It forwards HTTP and SSE servers only when the agent advertises
+the corresponding transport on the current connection. It warns once per connection on stderr,
+naming each skipped server and its transport.
 For a persistent session, close the existing session before switching its MCP config.
 
 `<agent>` can be:
@@ -60,18 +65,41 @@ Prompt options:
 ```bash
 -s, --session <name>   Use named session instead of cwd default
 --no-wait              Queue prompt and return immediately if session is busy
+--expect-record <id>   Require the exact local acpxRecordId (explicit prompt only)
 -f, --file <path>      Read prompt text from file (`-` means stdin)
 ```
 
 Notes:
 
-- Top-level `prompt`, `exec`, `cancel`, `set-mode`, `set`, `sessions`, and bare `acpx <prompt>` default to `codex`.
+- Top-level `prompt`, `exec`, `cancel`, `steer`, `set-mode`, `set`, `sessions`, and bare `acpx <prompt>` default to `codex`.
 - Top-level `flow run <file>` executes a user-authored workflow module and persists run state under `~/.acpx/flows/runs/`.
 - If a prompt argument is omitted, `acpx` reads prompt text from stdin when piped.
 - `--file` works for implicit prompt, `prompt`, and `exec` commands.
-- A `--file` path that does not exist or is a directory fails with `Prompt file not found: <path>` or `Prompt file is not a file: <path>` (exit 1) before any agent starts.
+- Use `acpx <agent> prompt -s <name> --expect-record <id> "…"` when another client can replace the named session. Copy the full `acpxRecordId` from `sessions new` or `sessions ensure` JSON output. If routing selects a different record, the CLI exits 4 before queueing the prompt, including with `--no-wait`. The check applies to the local record. The agent's reconnect policy still governs its ACP session. An empty `--expect-record` value (for example an unset shell variable) fails with `Expected record id must not be empty` (exit 2) before any session lookup.
+- A `--file` path that does not exist or is a directory fails with `Prompt file not found: <path>` or `Prompt file is not a file: <path>` (exit 1) before any agent starts. An empty `--file` value (for example an unset shell variable) fails with `Prompt file must not be empty` (exit 2) instead of falling back to stdin.
 - After an agent name, `--file` may appear before or after `prompt`/`exec`; an explicit value on the subcommand wins. `--no-wait` works before or after `prompt`, and omission still waits normally.
 - `acpx` with no args in an interactive terminal shows help.
+
+### Optional restored images
+
+Structured JSON content blocks from `--file` or stdin can mark a historical image
+as optional with `"_meta": { "ai.openclaw/optional": true }` on that image block. Use this
+only for images whose omission is acceptable, such as screenshots restored from
+earlier conversation history. Leave newly attached, required images unmarked.
+
+Immediately before sending a prompt, acpx uses the connected peer's live
+`agentCapabilities.promptCapabilities.image` value. If it is not `true`, acpx
+omits only images with that exact boolean marker and sends the remaining blocks
+in order. Image-capable peers still receive those images intact. Required images,
+audio, and embedded resources retain their capability checks; malformed media
+still fails validation. The same rule applies to `exec`, resumed sessions, and
+queued prompts. No CLI flag or configuration change is needed.
+
+Embedding hosts using `acpx/runtime` can pass
+`attachments: [{ mediaType: "image/png", data: "...", optional: true }]` to
+`runTurn()` or `startTurn()`. The runtime maps optional images to the same block
+metadata and leaves filtering to the live client. Omit `optional` for required
+attachments. Audio remains required even if marked.
 
 ## `flow run` subcommand
 
@@ -311,6 +339,18 @@ Behavior:
 - Sends cooperative `session/cancel` through queue-owner IPC when a prompt is running.
 - If no prompt is running, prints `nothing to cancel` and exits success.
 
+## `steer` command
+
+```bash
+acpx [global_options] <agent> steer [-s <name>] [text...]
+acpx [global_options] steer [-s <name>] [text...]   # defaults to codex
+```
+
+Behavior:
+
+- Sends `_session/steering` through queue-owner IPC to add text to the running turn, for agents advertising `_meta.steering.supported`.
+- Exits `1` without sending anything when the agent does not advertise steering (`ACP_STEERING_UNSUPPORTED`) or no turn is running (`ACP_TURN_NOT_ACTIVE`). It never queues a prompt; see [Session control](session-control.md#steer).
+
 ## `set-mode` command
 
 ```bash
@@ -327,6 +367,7 @@ Behavior:
 - Falls back to a direct client reconnect when no owner is running.
 - When fresh fallback is allowed, replaces the previous saved mode without replaying it; other saved settings restore first. A rejected replacement keeps the previous mode preference.
 - Prompt reconnect uses model metadata received while restoring a saved mode, including changed model controls and removed model support.
+- A loaded or resumed session that reports a different current mode gets the chosen mode back before the next prompt, unless the agent reported switching away from it itself.
 
 ## `set` command
 
@@ -675,7 +716,7 @@ Hard rule for the ACP stream:
 
 ### Command-specific JSON shapes
 
-With `--format json`, `prompt` and `exec` emit raw ACP JSON-RPC messages. Controls such as `cancel`, `set-mode`, and `set`, and queries such as `sessions list`, `show`, and `history`, emit command-specific JSON result documents. A command contacting an adapter does not by itself determine its output shape.
+With `--format json`, `prompt` and `exec` emit raw ACP JSON-RPC messages. Controls such as `cancel`, `steer`, `set-mode`, and `set`, and queries such as `sessions list`, `show`, and `history`, emit command-specific JSON result documents. A command contacting an adapter does not by itself determine its output shape.
 
 ### Sessions/query command output behavior
 
@@ -754,7 +795,7 @@ Related runtime behavior:
 - child processes inherit the current environment by default
 - Windows shell commands keep stdout and stderr available through `terminal/output`. Terminal kill and release requests fail if process cleanup cannot finish after escalation. The terminal remains available for a cleanup retry; restore a working `taskkill` command before retrying.
 - ACP `terminal/create` honors agent `outputByteLimit`; `0` stores nothing and the default when omitted is 64 KiB. Hosts can opt into an additional per-terminal retention ceiling with `ACPX_TERMINAL_MAX_OUTPUT_BYTES` (for example, `16777216` for 16 MiB). Unset, empty, or zero disables only the host ceiling, preserving the agent limit and default. Positive values must be safe integers. The smaller limit applies to combined stdout and stderr, retaining the newest UTF-8 output and reporting `truncated: true` when exceeded. Truncation drops an incomplete leading code point across writes; the retained output can be empty if no complete code point fits. This bounds retained output per terminal, not total process memory. Each ACP client snapshots the setting at construction; restart warm queue owners to change it.
-- An ACP `terminal/create` whose command or `cwd` does not exist fails with the spawn error's `ENOENT` code; when acpx can tell which piece is missing, the error message names it: the working directory, the executable path, or a command that is not on the child `PATH`.
+- An ACP `terminal/create` whose command or `cwd` does not exist fails with the spawn error's `ENOENT` code; when acpx can tell which piece is missing, the error message names it: the working directory, the executable path, or a command that is not on the child `PATH`. A `cwd` that is a regular file fails with `ENOTDIR` and the same working-directory message.
 
 ## Practical examples
 
