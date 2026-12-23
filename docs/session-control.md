@@ -1,6 +1,6 @@
 ---
 title: Session control
-description: cancel, set-mode, set, set model, and status — the verbs that adjust an in-flight or saved acpx session without restarting it.
+description: cancel, steer, set-mode, set, set model, and status — the verbs that adjust an in-flight or saved acpx session without restarting it.
 ---
 
 These commands change live session state without restarting an adapter or losing history. They route through the queue owner when one is active, and reconnect directly otherwise.
@@ -41,6 +41,30 @@ cancelled result without sending another prompt. Completed prompt responses and
 non-retryable failures keep their actual outcomes, including responses received
 before update draining finishes. Separately queued turns remain eligible to run.
 
+## `steer`
+
+```bash
+acpx codex steer "stop after the tests and summarize"
+acpx codex steer -s backend "use the staging database"
+acpx steer "keep it short"   # defaults to codex
+```
+
+Adds text to the running turn without cancelling it, for agents whose
+`initialize` response advertises `_meta.steering.supported`. acpx sends
+`_session/steering` through the queue owner, and the agent's reply continues in
+the original prompt's output. The steering text is saved in the session
+history as a user message. The text comes from arguments or piped stdin.
+
+- Prints `steered` (JSON: `{"action":"steer_result","acpxRecordId":"…","steered":true}`) once the agent accepted the text.
+- Exits `1` with `ACP_STEERING_UNSUPPORTED` when the agent does not advertise steering. Nothing is sent; use `prompt` to queue the text as the next turn.
+- Exits `1` with `ACP_TURN_NOT_ACTIVE` when no turn is running or the running turn is being cancelled. Nothing is delivered, including when the turn ends before the agent accepts the text; acpx asks the agent to refuse rather than start a separate turn.
+- An owner started by an older acpx fails the request with `QUEUE_REQUEST_INVALID` and sends nothing to the agent; let the owner expire while idle or close the session, then retry.
+
+`steer` never falls back to queueing, and `prompt` keeps queueing behind the
+active turn for every agent. Agents that steer through a concurrent
+`session/prompt` (Antigravity) are supported only by the embedded runtime's
+`steerTurn()`; see [Steering an active turn](prompting.md#steering-an-active-turn).
+
 ## `set-mode`
 
 ```bash
@@ -61,7 +85,9 @@ Unsupported mode ids are rejected by the adapter, often as `Invalid params`. `ac
 
 `set-mode` routes through the queue owner when active and falls back to a fresh client connection otherwise.
 
-When reconnect permits a fresh session, an explicit mode change replaces the saved mode without replaying that previous mode first. This lets you replace a mode the adapter no longer supports. Other saved model and config selections still restore before the requested change. The new mode is saved only after the adapter accepts it; rejection keeps the prior mode preference. Imported records always require their original native session. Persistent runtime sessions also require it, with one exception: when the load fails with an ACP internal load/resume error (-32603) and the session holds no earlier prompt, agent output, or saved resume marker, it is replaced by a fresh one. A prompt turn may hold only the prompt it just recorded; a control must hold none. The error alone does not prove the agent kept nothing.
+If a prompt fails because the adapter no longer accepts the saved mode, run `acpx <agent> set-mode <mode>` immediately. The idle queue owner skips the retired mode while applying its replacement. If the adapter rejects the new mode, the saved preference stays in effect and the next prompt retries it.
+
+When reconnect permits a fresh session, an explicit mode change replaces the saved mode without replaying that previous mode first. This lets you replace a mode the adapter no longer supports. Other saved model and config selections still restore before the requested change. The new mode is saved only after the adapter accepts it; rejection keeps the prior mode preference. Imported records always require their original native session. Persistent runtime sessions also require it, with one exception: when the load fails with either an ACP internal error (-32603) or a typed resource-not-found error (-32002) and the session holds no earlier prompt, agent output, or saved resume marker, it is replaced by a fresh one. A prompt turn may hold only the prompt it just recorded; a control must hold none. The error alone does not prove the agent kept nothing.
 
 This persistent-runtime exception also requires a saved record confirming that acpx created the backend with `session/new`. Under same-session-only policy, explicit native resumes and older records without creation provenance retain strict behavior, even when their local history is empty: the remote session may already contain context.
 
@@ -78,7 +104,11 @@ Calls ACP `session/set_config_option` with the adapter's config key. Values for 
 
 A config key named `mode` keeps config-option transport; `set-mode` uses the separate legacy mode control. Their saved preferences remain independent. Existing legacy-mode preferences are not reinterpreted as config selections.
 
-After a genuine resume or load, ACPX restores the saved model first when the adapter advertises model controls, then replays saved configuration. An already loaded, reusable session needs no replay. A failed replay stops the operation with an error instead of silently continuing with defaults.
+After a genuine resume or load, ACPX restores the saved model first when the adapter advertises model controls, then replays saved configuration. An already loaded, reusable session needs no replay.
+
+A mode chosen with `set-mode` is restored on a loaded or resumed session before the model and configuration when the agent reports a different current mode, as long as the agent has not reported switching away from the chosen mode itself. A mode the agent switches to on its own, such as leaving plan mode, is kept. Sessions that report no current mode and sessions without a chosen mode are left as they load. Fresh sessions always receive the chosen mode. A failed replay stops the operation with an error instead of silently continuing with defaults.
+
+When a saved config selection fails to replay, for example because the agent no longer advertises that value, the error names the saved key and value. Every later command that reconnects the session fails the same way until you replace it. `acpx <agent> [-s <name>] set <key> <value>` with an advertised value replaces the saved selection without replaying the old one first. Embedded runtimes can do the same with `setConfigOption`. No command clears a single saved selection; to drop it, start a fresh session with `acpx <agent> sessions new [--name <name>]`.
 
 For applications using `acpx/runtime`, `AcpxRuntime.setConfigOption(...)` returns the native ACP response, including its complete `configOptions`, after saving the accepted state. Use that response to update displayed model and reasoning controls from the same operation, including changed or removed sibling options.
 
@@ -177,6 +207,8 @@ The existing `list()` and `resolve()` methods retain their behavior, including c
 Registry lookups use explicit entries only. Names such as `constructor` and `__proto__` remain raw commands unless configured; configured values also appear in `list()` and can be inspected normally.
 
 After session acquisition, `getStatus({ handle }).models.availableModels` optionally supplies `{ modelId, name }` entries with native display names. `availableModelIds` remains available. IDs are opaque; pass the selected ID unchanged to `setModel`. Older session records without name metadata may omit `availableModels` until refreshed. A missing authenticated catalog remains a setup error even when its executable is installed. Ordinary `close` releases local inspection resources; optional remote discard and deletion of native history are separate operations.
+
+If an idle client's cleanup fails during ordinary `close`, the promise rejects with the cleanup error. Call `close` again on the same handle to retry. The backend session remains resumable.
 
 Within one runtime, turns for the same session record run in submission order; different session records remain concurrent. Queued turns can be cancelled without interrupting their predecessor, and controls continue to reach the active turn.
 

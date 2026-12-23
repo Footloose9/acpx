@@ -1,3 +1,4 @@
+import type { ChildProcess, SpawnOptions } from "node:child_process";
 import type {
   AgentCapabilities,
   AnyMessage,
@@ -12,8 +13,8 @@ import type {
   SetSessionConfigOptionResponse,
   StopReason,
   ToolKind,
-} from "@agentclientprotocol/sdk";
-export type { McpServer, SessionNotification } from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
+export type { McpServer, SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import type { PromptInput } from "./prompt-content.js";
 
 export type AcpPermissionRequest = {
@@ -264,6 +265,12 @@ export type AcpProcessLifecycle = {
   onExit?: (exit: AcpProcessExit) => Promise<void> | void;
 };
 
+/** Agent child-environment controls forwarded unchanged to `AcpClient`. */
+export type AgentProcessEnvironment = Pick<
+  AcpClientOptions,
+  "agentProcessEnv" | "agentProcessEnvAllow" | "agentProcessEnvBlock"
+>;
+
 export type AcpClientOptions = {
   agentCommand: string;
   agentArgv?: string[];
@@ -286,6 +293,7 @@ export type AcpClientOptions = {
   fs?: boolean;
   terminal?: boolean;
   elicitationModes?: readonly AcpElicitationMode[];
+  launchProcess?: (command: string, args: string[], options: SpawnOptions) => ChildProcess;
   processLifecycle?: AcpProcessLifecycle;
   processLaunchScope?: AcpProcessLaunchScope;
   suppressSdkConsoleErrors?: boolean;
@@ -293,6 +301,7 @@ export type AcpClientOptions = {
   sessionOptions?: {
     model?: string;
     allowedTools?: string[];
+    disallowedTools?: string[];
     maxTurns?: number;
     systemPrompt?: string | { append: string };
     env?: Record<string, string>;
@@ -443,6 +452,7 @@ export type SessionAcpxState = {
   session_options?: {
     model?: string;
     allowed_tools?: string[];
+    disallowed_tools?: string[];
     max_turns?: number;
     system_prompt?: string | { append: string };
     env?: Record<string, string>;
@@ -454,6 +464,12 @@ export type SessionImportedFrom = {
   cwdOriginal: string;
   exportedBy: string;
   exportedAt: string;
+};
+
+export type SessionAgentInfo = {
+  name: string;
+  version: string;
+  title?: string;
 };
 
 export type SessionRecord = {
@@ -481,6 +497,10 @@ export type SessionRecord = {
   lastAgentDisconnectReason?: string;
   protocolVersion?: number;
   agentCapabilities?: AgentCapabilities;
+  /** Agent identity reported by `initialize`; informational, not a capability. */
+  agentInfo?: SessionAgentInfo;
+  /** `InitializeResponse._meta`, where agents advertise extensions such as steering. */
+  initializeMeta?: Record<string, unknown>;
   title?: string | null;
   messages: SessionMessage[];
   updated_at: string;

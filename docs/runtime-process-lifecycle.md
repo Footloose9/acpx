@@ -20,6 +20,11 @@ owned cleanup can extend settlement beyond that deadline; host admission waits
 remain under host control. Probe completion does not settle a pending host
 admission callback or permit a later launch after the client has closed.
 
+If a process helper such as `ps` or `taskkill` times out, acpx still attempts
+each cleanup step. The helper rejects with `ETIMEDOUT` even if the runtime
+already released the child handle. Unexpected cleanup errors are available
+through the timeout error's `cause`.
+
 `onBeforeSpawn` and `onSpawned` are awaited admission boundaries. Rejecting before
 spawn prevents launch. Rejecting after spawn terminates the child before startup
 returns that error. An exit during admission is delivered after the admission
@@ -122,7 +127,18 @@ persist anything; the embedding host owns redaction, access and retention.
 argv in `cwd`, initializes ACP, creates a session, and returns normalized
 `AcpRuntimeSessionModels`, or `undefined` when no model metadata is advertised.
 It does not send a prompt, require a session store, or save an ACPX session record.
-The agent may still create its own native session history.
+The agent may still create its own native session history. Each inspection can
+leave another empty or untitled session in the agent's own session list, even
+though acpx sends no prompt. Closing the inspection transport does not delete
+that native history, and acpx does not run agent-specific deletion commands.
+
+Cache catalog results and refresh them deliberately instead of probing on every
+UI render or poll. When a session is already open, prefer its advertised models
+from `getStatus({ handle }).models`. Hosts that need native-history cleanup must
+manage it through the agent's supported tools; do not delete sessions solely
+because their title is empty or they have no messages, since another client may
+own them. The inspection result contains model metadata, not the created native
+session ID.
 
 Inspection denies permission requests and disables ACP filesystem and terminal
 capabilities. Runtime health probes disable their ACP filesystem and terminal
@@ -139,3 +155,24 @@ of at most 2,147,483,647 milliseconds and defaults to 120 seconds. Success,
 failure, cancellation, and timeout all wait for owned client cleanup. Cleanup
 can extend beyond the discovery deadline. A pre-aborted call does not launch
 the agent.
+
+## List and fork native sessions without a runtime store
+
+`listAgentSessions()` and `forkAgentSession()` from `acpx/runtime` use the same
+one-shot launch, options, permission policy and cleanup as `inspectAgentModels()`.
+`listAgentSessions({ agentCommand, cwd, cursor })` sends `session/list` filtered
+to `cwd` and returns one page of `{ sessionId, cwd, title, updatedAt,
+additionalDirectories }` entries with an opaque `nextCursor`.
+`forkAgentSession({ agentCommand, cwd, sessionId })` sends `session/fork` and
+returns the new native session id. Neither saves an ACPX session record. Attach
+a listed session or a fork with `ensureSession({ resumeSessionId })`. When the
+agent does not advertise `sessionCapabilities.list` or
+`sessionCapabilities.fork`, the call rejects with
+`ACP_BACKEND_UNSUPPORTED_CONTROL` before sending the request.
+
+## Handshake diagnostics
+
+`runtime.doctor()` returns optional `agentInfo` and `agentCapabilities` snapshots from
+the diagnostic ACP initialize response. These describe what the agent advertised,
+not verified feature conformance. The probe does not create a session or deliver
+messages to `onAcpMessage`; failed probes omit the snapshots.

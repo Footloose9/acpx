@@ -1,5 +1,5 @@
 import net from "node:net";
-import type { SetSessionConfigOptionResponse } from "@agentclientprotocol/sdk";
+import type { SetSessionConfigOptionResponse } from "@agentclientprotocol/sdk/unstable";
 import { normalizeOutputError } from "../../acp/error-normalization.js";
 import { recordPerfDuration } from "../../perf-metrics.js";
 import { textPrompt } from "../../prompt-content.js";
@@ -16,7 +16,7 @@ import {
   type QueueOwnerMessage,
   type QueueRequest,
 } from "./messages.js";
-import { queueRequestByteLimit, queueRequestExceedsLimit } from "./request-limit.js";
+import { QueueRequestReader, queueRequestByteLimit } from "./request-limit.js";
 import { QueueOutputBudget, QueueSocketOutput } from "./socket-output.js";
 
 const QUEUE_SOCKET_DRAIN_TIMEOUT_MS = 1_000;
@@ -94,6 +94,7 @@ export type QueueTask = {
 
 export type QueueOwnerControlHandlers = {
   cancelPrompt: () => Promise<boolean>;
+  steerPrompt: (prompt: PromptInput, requestId: string) => Promise<void>;
   closeSession: (timeoutMs?: number) => Promise<boolean>;
   setSessionMode: (modeId: string, timeoutMs?: number) => Promise<void>;
   setSessionModel: (
@@ -104,6 +105,7 @@ export type QueueOwnerControlHandlers = {
     configId: string,
     value: string,
     timeoutMs?: number,
+    normalizeModelSelector?: boolean,
   ) => Promise<SetSessionConfigOptionResponse>;
 };
 
@@ -131,12 +133,11 @@ export class SessionQueueOwner {
   private closed = false;
 
   private constructor(
-    server: net.Server,
     controlHandlers: QueueOwnerControlHandlers,
     lease: QueueOwnerSocketLease,
     options: SessionQueueOwnerOptions,
   ) {
-    this.server = server;
+    this.server = net.createServer((socket) => this.handleConnection(socket));
     this.controlHandlers = controlHandlers;
     this.ownerGeneration = lease.ownerGeneration;
     this.maxQueueDepth = Math.max(1, Math.round(options.maxQueueDepth));
@@ -151,11 +152,8 @@ export class SessionQueueOwner {
       maxQueueDepth: 16,
     },
   ): Promise<SessionQueueOwner> {
-    const ownerRef: { current: SessionQueueOwner | undefined } = { current: undefined };
-    const server = net.createServer((socket) => {
-      ownerRef.current?.handleConnection(socket);
-    });
-    ownerRef.current = new SessionQueueOwner(server, controlHandlers, lease, options);
+    const owner = new SessionQueueOwner(controlHandlers, lease, options);
+    const { server } = owner;
 
     await new Promise<void>((resolve, reject) => {
       const onListening = () => {
@@ -172,7 +170,7 @@ export class SessionQueueOwner {
       server.listen(lease.socketPath);
     });
 
-    return ownerRef.current;
+    return owner;
   }
 
   beginShutdown(): void {
@@ -484,6 +482,17 @@ export class SessionQueueOwner {
       });
       return true;
     }
+    if (request.type === "steer_prompt") {
+      this.handleControlRequest({
+        socket,
+        requestId: request.requestId,
+        run: async () => {
+          await this.controlHandlers.steerPrompt(request.prompt, request.requestId);
+          return { type: "steer_result", requestId: request.requestId, steered: true };
+        },
+      });
+      return true;
+    }
     if (request.type === "close_session") {
       this.handleControlRequest({
         socket,
@@ -545,6 +554,7 @@ export class SessionQueueOwner {
             request.configId,
             request.value,
             request.timeoutMs,
+            request.normalizeModelSelector,
           ),
         }),
       });
@@ -611,7 +621,6 @@ export class SessionQueueOwner {
       this.drainingSockets.delete(socket);
     });
 
-    let buffer = "";
     let handled = false;
 
     const processLine = (line: string): void => {
@@ -643,37 +652,15 @@ export class SessionQueueOwner {
       this.enqueuePromptRequest(socket, request);
     };
 
+    const reader = new QueueRequestReader(this.maxRequestBytes, processLine);
     socket.on("data", (chunk: string) => {
-      buffer += chunk;
-
-      let index = buffer.indexOf("\n");
-      while (index >= 0) {
-        const rawLine = buffer.slice(0, index);
-        if (this.rejectOversizedRequest(socket, rawLine)) {
-          return;
-        }
-        const line = rawLine.trim();
-        buffer = buffer.slice(index + 1);
-
-        if (line.length > 0) {
-          processLine(line);
-        }
-
-        index = buffer.indexOf("\n");
+      if (!reader.push(chunk)) {
+        socket.destroy();
       }
-      this.rejectOversizedRequest(socket, buffer);
     });
 
     socket.on("error", () => {
       // no-op: queue processing continues even if client disconnects
     });
-  }
-
-  private rejectOversizedRequest(socket: net.Socket, line: string): boolean {
-    if (!queueRequestExceedsLimit(line, this.maxRequestBytes)) {
-      return false;
-    }
-    socket.destroy();
-    return true;
   }
 }

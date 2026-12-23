@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import type { SetSessionConfigOptionResponse } from "@agentclientprotocol/sdk";
+import type { SetSessionConfigOptionResponse } from "@agentclientprotocol/sdk/unstable";
 import type { SessionModelState } from "../src/acp/model-support.js";
 import {
   connectAndLoadSession,
@@ -38,6 +38,7 @@ type FakeClient = {
     models?: SessionModelState;
     configOptionsPresent?: boolean;
     legacyModelMetadataPresent?: boolean;
+    currentModeId?: string;
   }>;
   loadSessionWithOptions: (
     sessionId: string,
@@ -49,6 +50,7 @@ type FakeClient = {
     models?: SessionModelState;
     configOptionsPresent?: boolean;
     legacyModelMetadataPresent?: boolean;
+    currentModeId?: string;
   }>;
   createSession: (cwd: string) => Promise<{
     sessionId: string;
@@ -101,6 +103,7 @@ test("connectAndLoadSession prefers session/resume for resume-capable sessions",
     const record = makeSessionRecord({
       acpxRecordId: "resume-record",
       acpSessionId: "resume-session",
+      agentSessionId: "runtime-session",
       agentCommand: "agent",
       cwd,
     });
@@ -116,7 +119,7 @@ test("connectAndLoadSession prefers session/resume for resume-capable sessions",
       resumeSession: async (sessionId, resumeCwd) => {
         assert.equal(sessionId, "resume-session");
         assert.equal(resumeCwd, cwd);
-        return { agentSessionId: "runtime-session" };
+        return {};
       },
       loadSessionWithOptions: async () => {
         throw new Error("loadSessionWithOptions should not be called");
@@ -658,6 +661,7 @@ test("connectAndLoadSession recovers a control connection on a truly new session
       acpxRecordId: "control-new-record",
       acpx: { session_origin: "new" },
       acpSessionId: "control-new-session",
+      agentSessionId: "stale-control-runtime",
       agentCommand: "agent",
       cwd,
       messages: [],
@@ -700,8 +704,22 @@ test("connectAndLoadSession recovers a control connection on a truly new session
   });
 });
 
-for (const history of ["prompt", "resume", "unknown-origin", "resumed-origin"] as const) {
-  test(`connectAndLoadSession refuses a same-session control with prior ${history} history`, async () => {
+for (const { history, code } of [
+  ...["prompt", "resume", "unknown-origin", "resumed-origin"].map((history) => ({
+    history,
+    code: -32603,
+  })),
+  ...["agent", "imported", "explicit-resume"].map((history) => ({ history, code: -32002 })),
+  ...[undefined, -32601, -32602, -32000].map((code) => ({
+    history: "unrecognized-error",
+    code,
+  })),
+]) {
+  const unrecognizedError = history === "unrecognized-error";
+  const name = unrecognizedError
+    ? `connectAndLoadSession refuses unprompted recovery for an unrecognized missing-session error (${code})`
+    : `connectAndLoadSession refuses a same-session control with prior ${history} history (${code})`;
+  test(name, async () => {
     await withTempHome(async (homeDir) => {
       const cwd = path.join(homeDir, "workspace");
       await fs.mkdir(cwd, { recursive: true });
@@ -720,7 +738,19 @@ for (const history of ["prompt", "resume", "unknown-origin", "resumed-origin"] a
             ? ["Resume"]
             : history === "prompt"
               ? [{ User: { id: "prior-prompt", content: [{ Text: "prior prompt" }] } }]
-              : [],
+              : history === "agent"
+                ? [{ Agent: { content: [{ Text: "prior output" }], tool_results: {} } }]
+                : [],
+        ...(history === "imported"
+          ? {
+              importedFrom: {
+                recordId: "source-record",
+                cwdOriginal: "/source/workspace",
+                exportedBy: "source-user",
+                exportedAt: "2026-01-01T00:00:00.000Z",
+              },
+            }
+          : {}),
       });
 
       const client: FakeClient = {
@@ -730,12 +760,9 @@ for (const history of ["prompt", "resume", "unknown-origin", "resumed-origin"] a
         supportsLoadSession: () => true,
         supportsResumeSession: () => false,
         loadSessionWithOptions: async () => {
-          throw {
-            error: {
-              code: -32603,
-              message: "backend temporarily unavailable",
-            },
-          };
+          throw unrecognizedError
+            ? { code, message: "Resource not found" }
+            : { error: { code, message: "backend temporarily unavailable" } };
         },
         createSession: async () => {
           throw new Error("createSession should not be called");
@@ -750,10 +777,13 @@ for (const history of ["prompt", "resume", "unknown-origin", "resumed-origin"] a
             client: client as never,
             record,
             resumePolicy: "same-session-only",
+            strictResume: history === "explicit-resume",
             timeoutMs: 1_000,
             activeController: ACTIVE_CONTROLLER,
           }),
-        /Persistent ACP session control-prior-prompt-session could not be resumed: .*backend temporarily unavailable/i,
+        unrecognizedError
+          ? /Persistent ACP session control-prior-prompt-session could not be resumed/
+          : /Persistent ACP session control-prior-prompt-session could not be resumed: .*backend temporarily unavailable/i,
       );
 
       assert.equal(record.acpSessionId, "control-prior-prompt-session");
@@ -1218,6 +1248,7 @@ test("connectAndLoadSession replays desired model on a fresh session", async () 
     const record = makeSessionRecord({
       acpxRecordId: "model-replay-record",
       acpSessionId: "stale-session",
+      agentSessionId: "stale-runtime",
       agentCommand: "agent",
       cwd,
       acpx: {
@@ -1246,7 +1277,6 @@ test("connectAndLoadSession replays desired model on a fresh session", async () 
       },
       createSession: async () => ({
         sessionId: "fresh-session",
-        agentSessionId: "fresh-runtime",
         models: buildModelsState("default-model"),
       }),
       setSessionMode: async () => {},
@@ -1279,6 +1309,8 @@ test("connectAndLoadSession replays desired model on a fresh session", async () 
     assert.equal(result.resumed, false);
     assert.equal(setModelCalls, 1);
     assert.equal(record.acpSessionId, "fresh-session");
+    assert.equal(record.agentSessionId, undefined);
+    assert.equal(result.agentSessionId, undefined);
     assert.equal(record.acpx?.current_model_id, "gpt-5.4");
     assert.deepEqual(record.acpx?.available_models, ["gpt-5.4"]);
   });
@@ -1756,7 +1788,7 @@ for (const connection of ["fresh", "load", "resume"] as const) {
           assert.equal(sessionId, connection === "fresh" ? "fresh-session" : "stale-session");
           assert.equal(configId, "reasoning_effort");
           assert.equal(value, "xhigh");
-          throw new Error("config restore rejected");
+          throw new Error("config restore rejected.");
         },
       };
 
@@ -1771,9 +1803,9 @@ for (const connection of ["fresh", "load", "resume"] as const) {
           assert(error instanceof Error);
           assert.equal(error.name, "SessionConfigOptionReplayError");
           assert.equal((error as Error & { retryable?: boolean }).retryable, true);
-          assert.match(
+          assert.equal(
             error.message,
-            /Failed to replay saved session config option reasoning_effort/,
+            `Failed to replay saved session config option reasoning_effort = "xhigh" on ACP session ${connection === "fresh" ? "fresh-session" : "stale-session"}: config restore rejected. If the agent no longer accepts this saved value, every reconnect fails the same way until you replace it: set reasoning_effort to a value the agent advertises, or start a new session.`,
           );
           return true;
         },
@@ -1858,4 +1890,146 @@ function makeSessionRecord(
 
 async function withTempHome(run: (homeDir: string) => Promise<void>): Promise<void> {
   await withTempHomeFixture("acpx-connect-load-home-", run);
+}
+
+for (const connection of ["load", "resume"] as const) {
+  for (const scenario of [
+    { name: "restores a dropped explicit mode", reported: "auto", replays: true },
+    {
+      name: "restores a dropped mode last seen as the explicit mode",
+      reported: "auto",
+      observed: "plan",
+      replays: true,
+    },
+    { name: "keeps an explicit mode the session still reports", reported: "plan", replays: false },
+    { name: "sends no mode when the session reports none", reported: undefined, replays: false },
+    {
+      name: "keeps a mode the agent switched to on its own",
+      reported: "auto",
+      observed: "auto",
+      replays: false,
+    },
+    {
+      name: "leaves the mode to an explicit replacement",
+      reported: "auto",
+      replacingMode: true as const,
+      replays: false,
+    },
+  ]) {
+    test(`connectAndLoadSession after ${connection} ${scenario.name}`, async () => {
+      await withTempHome(async (homeDir) => {
+        const cwd = path.join(homeDir, "workspace");
+        await fs.mkdir(cwd, { recursive: true });
+        const record = makeSessionRecord({
+          acpxRecordId: "mode-reconnect-record",
+          acpSessionId: "loaded-session",
+          agentCommand: "agent",
+          cwd,
+          acpx: {
+            desired_mode_id: "plan",
+            ...(scenario.observed ? { current_mode_id: scenario.observed } : {}),
+            session_options: { model: "gpt-5.4" },
+          },
+        });
+        const calls: string[] = [];
+        const loaded = async () => ({
+          models: buildModelsState("default-model"),
+          ...(scenario.reported ? { currentModeId: scenario.reported } : {}),
+        });
+        const client: FakeClient = {
+          hasReusableSession: () => false,
+          start: async () => {},
+          getAgentLifecycleSnapshot: () => ({ running: true }),
+          supportsLoadSession: () => connection === "load",
+          supportsResumeSession: () => connection === "resume",
+          resumeSession: loaded,
+          loadSessionWithOptions: loaded,
+          createSession: async () => assert.fail("the saved session must be reconnected"),
+          setSessionMode: async (sessionId, modeId) => {
+            calls.push(`${sessionId}:mode:${modeId}`);
+          },
+          setSessionModel: async (sessionId, modelId) => {
+            calls.push(`${sessionId}:model:${modelId}`);
+          },
+        };
+
+        await connectAndLoadSession({
+          client: client as never,
+          record,
+          activeController: ACTIVE_CONTROLLER,
+          ...(scenario.replacingMode ? { replacingMode: scenario.replacingMode } : {}),
+        });
+
+        assert.deepEqual(calls, [
+          ...(scenario.replays ? ["loaded-session:mode:plan"] : []),
+          "loaded-session:model:gpt-5.4",
+        ]);
+        assert.equal(record.acpx?.desired_mode_id, "plan");
+        assert.equal(record.acpx?.current_mode_id, scenario.replays ? "plan" : scenario.observed);
+      });
+    });
+  }
+}
+
+for (const connection of ["load", "resume"] as const) {
+  test(`connectAndLoadSession after ${connection} fails before other controls when the dropped mode is rejected`, async () => {
+    await withTempHome(async (homeDir) => {
+      const cwd = path.join(homeDir, "workspace");
+      await fs.mkdir(cwd, { recursive: true });
+      const record = makeSessionRecord({
+        acpxRecordId: "mode-reconnect-rejected",
+        acpSessionId: "loaded-session",
+        agentSessionId: "loaded-native",
+        agentCommand: "agent",
+        cwd,
+        acpx: {
+          desired_mode_id: "plan",
+          session_options: { model: "gpt-5.4" },
+          desired_config_options: { reasoning_effort: "high" },
+        },
+      });
+      const before = structuredClone(record.acpx);
+      const loaded = async () => ({
+        agentSessionId: "reloaded-native",
+        models: buildModelsState("default-model"),
+        currentModeId: "auto",
+      });
+      const client: FakeClient = {
+        hasReusableSession: () => false,
+        start: async () => {},
+        getAgentLifecycleSnapshot: () => ({ running: true }),
+        supportsLoadSession: () => connection === "load",
+        supportsResumeSession: () => connection === "resume",
+        resumeSession: loaded,
+        loadSessionWithOptions: loaded,
+        createSession: async () => assert.fail("the saved session must be reconnected"),
+        setSessionMode: async () => {
+          throw new Error("plan mode is unavailable");
+        },
+        setSessionModel: async () => assert.fail("model must not replay after mode rejection"),
+        setSessionConfigOption: async () =>
+          assert.fail("config must not replay after mode rejection"),
+      };
+
+      await assert.rejects(
+        connectAndLoadSession({
+          client: client as never,
+          record,
+          activeController: ACTIVE_CONTROLLER,
+        }),
+        (error: unknown) => {
+          assert(error instanceof Error);
+          assert.equal(error.name, "SessionModeReplayError");
+          assert.equal((error as Error & { retryable?: boolean }).retryable, true);
+          assert.match(
+            error.message,
+            /Failed to replay saved session mode plan on ACP session loaded-session/,
+          );
+          return true;
+        },
+      );
+      assert.equal(record.agentSessionId, "loaded-native");
+      assert.deepEqual(JSON.parse(JSON.stringify(record.acpx)), before);
+    });
+  });
 }

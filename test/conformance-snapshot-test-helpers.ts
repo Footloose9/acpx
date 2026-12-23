@@ -9,6 +9,7 @@ const QUERY_BUDGET_WITNESS_BODY = String.raw`const { AsyncLocalStorage } = await
 const { syncBuiltinESMExports } = await import("node:module");
 const { setTimeout: schedule } = await import("node:timers");
 const { default: childProcess } = await import("node:child_process");
+const { default: workerThreads } = await import("node:worker_threads");
 const context = new AsyncLocalStorage();
 let nextPhase = 0;
 let nextSnapshot = 0;
@@ -19,12 +20,9 @@ childProcess.execFile = function (...args) {
   const scope = context.getStore();
   const argv = args[1];
   const callback = args.at(-1);
-  const linuxTable = process.platform === "linux" && args[0] === process.execPath &&
-    Array.isArray(argv) && argv[0] === "--input-type=commonjs" && argv[1] === "-e" &&
-    argv[3] === "all" && argv[4] === String(process.pid);
   const posixTable = process.platform === "darwin" && args[0] === "ps" &&
     Array.isArray(argv) && argv.includes("-e") && argv.includes("pid=,ppid=,pgid=,stat=,lstart=");
-  if (!scope?.snapshot || (!linuxTable && !posixTable) || typeof callback !== "function") {
+  if (!scope?.snapshot || !posixTable || typeof callback !== "function") {
     return Reflect.apply(realExecFile, this, args);
   }
   const helper = ++nextHelper;
@@ -45,6 +43,45 @@ childProcess.execFile = function (...args) {
   record({ kind: "helper-start", helper, helperPid: child.pid, ...scope, configuredDelayMs: 350 });
   child.once("exit", (code, signal) => record({ kind: "helper-exit", helper, code, signal, ...scope }));
   return child; // Exact real ChildProcess; no replacement result or synthetic snapshot.
+};
+const RealWorker = workerThreads.Worker;
+workerThreads.Worker = function (source, options) {
+  const scope = context.getStore();
+  if (!scope?.snapshot || options?.workerData?.[0] !== "all") return new RealWorker(source, options);
+  const worker = new RealWorker(
+    "const witnessPort = require('node:worker_threads').parentPort;" +
+    "const nativeSend = witnessPort.postMessage.bind(witnessPort);" +
+    "witnessPort.postMessage = value => { nativeSend({ budgetWitnessNative: true });" +
+    "setTimeout(() => nativeSend(value), 350); };" + source, options);
+  const helper = ++nextHelper;
+  const started = performance.now();
+  let nativeAt;
+  let exitDeadline;
+  const emit = worker.emit;
+  worker.emit = function (event, ...args) {
+    if (event === "message" && args[0]?.budgetWitnessNative) {
+      nativeAt = performance.now();
+      record({ kind: "helper-native-callback", helper, ...scope, elapsedMs: nativeAt - started,
+        errorCode: null, errorMessage: null });
+      return true;
+    }
+    if (event === "message") {
+      // The query unreferences the worker after delivery. Keep the test alive
+      // for the real exit receipt without changing the worker's lifetime.
+      exitDeadline = schedule(() => {
+        throw new Error("Process table worker did not exit after delivering its result");
+      }, scope.timeoutMs);
+      record({ kind: "helper-deliver-callback", helper, ...scope,
+        elapsedMs: performance.now() - started, delayMs: performance.now() - nativeAt });
+    }
+    return Reflect.apply(emit, this, [event, ...args]);
+  };
+  record({ kind: "helper-start", helper, helperPid: process.pid, worker: true, ...scope, configuredDelayMs: 350 });
+  worker.once("exit", code => {
+    clearTimeout(exitDeadline);
+    record({ kind: "helper-exit", helper, code, signal: null, ...scope });
+  });
+  return worker;
 };
 syncBuiltinESMExports();
 
@@ -122,6 +159,7 @@ type BudgetRow = {
   snapshot?: number;
   helper?: number;
   helperPid?: number;
+  worker?: boolean;
   waitMs?: number;
   timeoutMs?: number;
   overallRemainingMs?: number;
@@ -176,10 +214,12 @@ export async function verifySlowTableBudget(
   const helperExit = budgetRows.find(
     (row) => row.kind === "helper-exit" && row.helper === helperStart.helper,
   );
-  assert.ok(callback && delivered && helperExit);
+  assert.ok(callback, "process table helper must report its native result");
+  assert.ok(delivered, "the delayed result must reach the runner");
+  assert.ok(helperExit, "the process table helper must exit");
   assert.equal(callback.errorCode, null);
   assert.equal(callback.errorMessage, null);
-  assert.equal(helperExit.code, 0);
+  assert.ok(helperExit.code === 0 || (helperStart.worker && helperExit.code === 1));
   assert.equal(helperExit.signal, null);
   assert.ok((delivered.delayMs ?? 0) > 250, "native callback must be withheld beyond old grace");
   const result = budgetRows.find(

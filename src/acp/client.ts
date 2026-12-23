@@ -1,6 +1,7 @@
-import { spawn, type ChildProcess, type ChildProcessByStdio } from "node:child_process";
+import type { ChildProcess, ChildProcessByStdio } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Readable, Writable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
   PROTOCOL_VERSION,
@@ -18,9 +19,11 @@ import {
   type InitializeRequest,
   type InitializeResponse,
   type JsonRpcId,
+  type ForkSessionResponse,
   type ListSessionsRequest,
   type ListSessionsResponse,
   type LoadSessionResponse,
+  type McpServer,
   type NewSessionResponse,
   type PromptResponse,
   type ReadTextFileRequest,
@@ -33,9 +36,12 @@ import {
   type WriteTextFileRequest,
   type WriteTextFileResponse,
   type SessionConfigOption,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { FsSafeError } from "@openclaw/fs-safe/errors";
-import { resolveBuiltInAgentLaunch } from "../agent-registry.js";
+import {
+  resolveBuiltInAgentLaunch,
+  resolvePreferredInstalledAgentCommand,
+} from "../agent-registry.js";
 import {
   assertControlAuthority,
   TimeoutError,
@@ -62,7 +68,12 @@ import {
   withPermissionMetadata,
 } from "../permissions.js";
 import { getUnsupportedPromptContentMessage, textPrompt } from "../prompt-content.js";
-import { buildAgentSpawnCommand, buildSpawnCommandOptions } from "../spawn-command-options.js";
+import {
+  buildAgentSpawnCommand,
+  buildSpawnCommandOptions,
+  readWindowsEnvValue,
+  resolveInstalledExecutable,
+} from "../spawn-command-options.js";
 import type {
   AcpClientOptions,
   AcpElicitationHandler,
@@ -77,6 +88,8 @@ import type {
   PromptInput,
 } from "../types.js";
 import {
+  acceptsMcpTransport,
+  advertisesAntigravitySystemPromptAppend,
   buildClaudeAcpSessionCreateTimeoutMessage,
   buildClaudeCodeOptionsMeta,
   buildGeminiAcpStartupTimeoutMessage,
@@ -94,6 +107,7 @@ import {
   resolveGeminiAcpStartupTimeoutMs,
   resolveGeminiCommandArgs,
   shouldIgnoreNonJsonAgentOutputLine,
+  withAntigravitySystemPrompt,
 } from "./agent-command.js";
 import { extractAgentSessionId } from "./agent-session-id.js";
 import {
@@ -105,6 +119,7 @@ import {
   asAbsoluteCwd,
   isoNow,
   isChildProcessRunning,
+  launchLocalProcess,
   requireAgentStdio,
   resolveAgentCommandParts,
   resolveAgentSessionCwd,
@@ -112,6 +127,7 @@ import {
   waitForSpawn,
 } from "./client-process.js";
 import { resolveClientCapabilities, resolveClientInfo } from "./client-protocol.js";
+import { normalizeCodeBuddyPermissionRequest } from "./codebuddy-compat.js";
 import { codexPermissionNotice, preferCodexPermissionRefusal } from "./codex-compat.js";
 import {
   admitCommandProbe,
@@ -133,11 +149,13 @@ import {
   readMaxAcpMessageBytes,
 } from "./ndjson-stream.js";
 import { observeAcpStream } from "./observed-stream.js";
+import { isOpenClawAcpAgent, openClawResumeMeta } from "./openclaw-session.js";
 import { ProcessDescendants } from "./process-descendants.js";
 import {
   formatSessionControlAcpSummary,
   maybeWrapSessionControlError,
 } from "./session-control-errors.js";
+import { SESSION_STEERING_METHOD } from "./steering.js";
 import { TerminalManager } from "./terminal-manager.js";
 
 export { buildSpawnCommandOptions };
@@ -235,6 +253,8 @@ export type SessionLoadResult = {
   models?: SessionModelState;
   configOptionsPresent: boolean;
   legacyModelMetadataPresent: boolean;
+  /** Legacy mode the agent reports for the reconnected session, when it reports one. */
+  currentModeId?: string;
 };
 
 export type SessionResumeResult = SessionLoadResult;
@@ -278,7 +298,13 @@ function toReconnectedSessionResult(
     models: modelStateFromSessionResponse({ configOptions, response }),
     configOptionsPresent: configOptions !== undefined,
     legacyModelMetadataPresent: hasResponseField(response, "models"),
+    currentModeId: readReportedModeId(response),
   };
+}
+
+function readReportedModeId(response: ReconnectedSessionResponse | undefined): string | undefined {
+  const modeId = response?.modes?.currentModeId;
+  return typeof modeId === "string" && modeId.trim() ? modeId.trim() : undefined;
 }
 
 type AgentDisconnectReason = "process_exit" | "process_close" | "pipe_close" | "connection_close";
@@ -344,6 +370,13 @@ type AuthSelection = {
   source: "env" | "config" | "agent";
 };
 
+// Without a search path the installed lookup would resolve against the working
+// directory, so a workspace file could replace the configured launch.
+function hasCommandSearchPath(env: NodeJS.ProcessEnv): boolean {
+  const searchPath = process.platform === "win32" ? readWindowsEnvValue(env, "PATH") : env.PATH;
+  return Boolean(searchPath);
+}
+
 type AgentLaunchPlan = {
   spawnCommand: string;
   args: string[];
@@ -395,14 +428,18 @@ function cancelledPermissionResponse(): RequestPermissionResponse {
 }
 
 export class AcpClient {
+  private readonly launchProcess: NonNullable<AcpClientOptions["launchProcess"]>;
   private options: AcpClientOptions & { elicitationModes: readonly AcpElicitationMode[] };
   private connection?: ClientConnection;
   private agent?: ChildProcessByStdio<Writable, Readable, Readable>;
   private readonly agentDescendants = new WeakMap<ChildProcess, ProcessDescendants>();
   private readonly agentCleanups = new WeakMap<ChildProcess, Promise<void>>();
+  private readonly pendingSpawns = new WeakMap<ChildProcess, Promise<void>>();
   private readonly commandProbes = new Set<ChildProcess>();
   private initResult?: InitializeResponse;
+  private mcpSkipWarnedFor?: InitializeResponse;
   private loadedSessionId?: string;
+  private loadedModelControl?: { sessionId: string; configId: string | undefined };
   private eventHandlers: Pick<
     AcpClientOptions,
     | "onAcpMessage"
@@ -438,6 +475,7 @@ export class AcpClient {
   private readonly pendingConnectionRequests = new Set<PendingConnectionRequest>();
 
   constructor(options: AcpClientOptions) {
+    this.launchProcess = options.launchProcess ?? launchLocalProcess;
     this.options = {
       ...options,
       cwd: asAbsoluteCwd(options.cwd),
@@ -464,15 +502,18 @@ export class AcpClient {
         this.eventHandlers.onClientOperation?.(operation);
       },
     });
-    this.terminalManager = new TerminalManager({
-      cwd: this.options.cwd,
-      inheritedEnv: this.inheritedEnvPolicy(),
-      permissionMode: this.options.permissionMode,
-      nonInteractivePermissions: this.options.nonInteractivePermissions,
-      onOperation: (operation) => {
-        this.eventHandlers.onClientOperation?.(operation);
+    this.terminalManager = new TerminalManager(
+      {
+        cwd: this.options.cwd,
+        inheritedEnv: this.inheritedEnvPolicy(),
+        permissionMode: this.options.permissionMode,
+        nonInteractivePermissions: this.options.nonInteractivePermissions,
+        onOperation: (operation) => {
+          this.eventHandlers.onClientOperation?.(operation);
+        },
       },
-    });
+      this.launchProcess,
+    );
   }
 
   get initializeResult(): InitializeResponse | undefined {
@@ -512,6 +553,10 @@ export class AcpClient {
 
   supportsListSessions(): boolean {
     return Boolean(this.initResult?.agentCapabilities?.sessionCapabilities?.list);
+  }
+
+  supportsForkSession(): boolean {
+    return Boolean(this.initResult?.agentCapabilities?.sessionCapabilities?.fork);
   }
 
   setEventHandlers(
@@ -598,6 +643,12 @@ export class AcpClient {
     return this.hasLiveConnection() && this.loadedSessionId === sessionId;
   }
 
+  liveModelConfigId(sessionId: string): string | undefined {
+    return this.hasReusableSession(sessionId) && this.loadedModelControl?.sessionId === sessionId
+      ? this.loadedModelControl.configId
+      : undefined;
+  }
+
   hasActivePrompt(sessionId?: string): boolean {
     if (!this.activePrompt) {
       return false;
@@ -660,7 +711,7 @@ export class AcpClient {
     });
     const startupFailure = this.createStartupFailureWatcher(child, startupStderr);
     try {
-      await this.admitAndObserveSpawnedProcess(child, startedProcess);
+      await this.admitAndObserveSpawnedProcess(child, startedProcess, authority);
       const admissionExit = startupFailure.getError();
       if (admissionExit) {
         throw admissionExit;
@@ -738,7 +789,6 @@ export class AcpClient {
       this.options.agentArgv,
     );
     const resolvedBuiltInLaunch = resolveBuiltInAgentLaunch(this.options.agentCommand);
-    const spawnCommand = resolvedBuiltInLaunch?.command ?? configuredCommand.command;
     const spawnOptions = buildAgentSpawnOptions(
       this.options.cwd,
       this.options.authCredentials,
@@ -746,6 +796,15 @@ export class AcpClient {
       this.options.agentProcessEnv,
       this.inheritedEnvPolicy(),
     );
+    const launchCommand =
+      resolvedBuiltInLaunch ??
+      resolvePreferredInstalledAgentCommand(configuredCommand, (command) =>
+        hasCommandSearchPath(spawnOptions.env)
+          ? resolveInstalledExecutable(command, spawnOptions)
+          : undefined,
+      ) ??
+      configuredCommand;
+    const spawnCommand = launchCommand.command;
     const commandContext: AgentLaunchPlan["commandContext"] = {
       env: spawnOptions.env,
       readOutput: async (command, args, timeoutMs, diagnostic = false) => {
@@ -772,7 +831,7 @@ export class AcpClient {
         }
       },
     };
-    let args = resolvedBuiltInLaunch?.args ?? configuredCommand.args;
+    let args = [...launchCommand.args];
     args = await resolveGeminiCommandArgs(spawnCommand, args, commandContext);
     if (isQoderAcpCommand(spawnCommand, args)) {
       args = buildQoderAcpCommandArgs(args, this.options);
@@ -865,13 +924,19 @@ export class AcpClient {
     await this.options.processLifecycle?.onBeforeSpawn?.(launch);
     assertControlAuthority(authority);
 
-    let spawnedChild: ChildProcessByStdio<Writable, Readable, Readable>;
+    let spawnedChild: ChildProcess | undefined;
     try {
-      spawnedChild = spawn(launch.command, [...launch.args], {
+      spawnedChild = this.launchProcess(launch.command, [...launch.args], {
         ...plan.spawnOptions,
         windowsVerbatimArguments: prepared.windowsVerbatimArguments,
       });
       await waitForSpawn(spawnedChild);
+      this.agentDescendants.set(spawnedChild, new ProcessDescendants(spawnedChild));
+      const child = requireAgentStdio(spawnedChild);
+      if (child.pid === undefined) {
+        throw new Error("spawned agent process did not expose a PID");
+      }
+      return { child, process: this.startedProcess(launch, child.pid) };
     } catch (error) {
       const spawnError = new AgentSpawnError(this.options.agentCommand, error, {
         command: launch.command,
@@ -879,22 +944,11 @@ export class AcpClient {
         env: plan.spawnOptions.env,
       });
       this.notifyProcessSpawnFailure(launch, spawnError);
+      if (spawnedChild) {
+        await this.terminateAgentProcess(spawnedChild);
+      }
       throw spawnError;
     }
-
-    const child = requireAgentStdio(spawnedChild);
-    this.agentDescendants.set(child, new ProcessDescendants(child));
-    const pid = child.pid;
-    if (pid === undefined) {
-      const spawnError = new AgentSpawnError(
-        this.options.agentCommand,
-        new Error("spawned agent process did not expose a PID"),
-      );
-      this.notifyProcessSpawnFailure(launch, spawnError);
-      await this.terminateAgentProcess(child);
-      throw spawnError;
-    }
-    return { child, process: this.startedProcess(launch, pid) };
   }
 
   private assertCommandProbeActive(epoch: number, authority?: AcpControlAuthority): void {
@@ -927,7 +981,7 @@ export class AcpClient {
 
     let child: ChildProcess;
     try {
-      child = spawn(launch.command, [...launch.args], {
+      child = this.launchProcess(launch.command, [...launch.args], {
         cwd: options.cwd,
         env: options.env,
         stdio: ["ignore", "pipe", "pipe"],
@@ -948,12 +1002,17 @@ export class AcpClient {
     }
     this.commandProbes.add(child);
     this.agentDescendants.set(child, new ProcessDescendants(child, { ownProcessGroup: true }));
+    const spawned = waitForSpawn(child);
+    this.pendingSpawns.set(
+      child,
+      spawned.catch(() => {}),
+    );
     const capture = captureCommandProbeOutput(child, timeoutMs, () =>
       this.terminateAgentProcess(child),
     );
     try {
       try {
-        await waitForSpawn(child);
+        await spawned;
       } catch (error) {
         this.notifyProcessSpawnFailure(
           launch,
@@ -998,12 +1057,14 @@ export class AcpClient {
   private async admitAndObserveSpawnedProcess(
     child: ChildProcessByStdio<Writable, Readable, Readable>,
     process: AcpProcessStarted,
+    authority?: AcpControlAuthority,
   ): Promise<void> {
     await this.admitSpawnedProcess(
       child,
       (barrier) => this.attachAgentLifecycleObservers(child, process, barrier),
       async () => {
         await this.options.processLifecycle?.onSpawned?.(process);
+        assertControlAuthority(authority);
       },
     );
   }
@@ -1171,7 +1232,10 @@ export class AcpClient {
     readable: ReadableStream<AnyMessage>;
     writable: WritableStream<AnyMessage>;
   }): ReturnType<typeof observeAcpStream> {
+    const { command } = resolveAgentCommandParts(this.options.agentCommand, this.options.agentArgv);
     return observeAcpStream(base, {
+      normalizeInbound: (message) =>
+        normalizeCodeBuddyPermissionRequest(message, command, this.initResult?.agentInfo?.name),
       onMessage: (direction, message) => {
         this.eventHandlers.onAcpOutputMessage?.(direction, message);
         this.eventHandlers.onAcpMessage?.(direction, message);
@@ -1183,15 +1247,46 @@ export class AcpClient {
     });
   }
 
+  private isOpenClawAgent(): boolean {
+    return isOpenClawAcpAgent(
+      this.options.agentCommand,
+      this.options.agentArgv,
+      this.initResult?.agentInfo?.name,
+    );
+  }
+
+  private sessionMcpServers(): McpServer[] {
+    const agentCapabilities = this.initResult?.agentCapabilities;
+    const servers = this.options.mcpServers ?? [];
+    const supported = servers.filter(
+      (server) => !("type" in server) || acceptsMcpTransport(agentCapabilities, server.type),
+    );
+    const skipped = servers.flatMap((server) =>
+      "type" in server && !supported.includes(server) ? [`${server.name} (${server.type})`] : [],
+    );
+    if (skipped.length > 0 && this.mcpSkipWarnedFor !== this.initResult) {
+      this.mcpSkipWarnedFor = this.initResult;
+      if (!this.options.suppressSdkConsoleErrors) {
+        process.stderr.write(
+          `[acpx] Skipped MCP servers whose transport the agent did not advertise: ${skipped.join(", ")}\n`,
+        );
+      }
+    }
+    return supported;
+  }
+
   private sessionMeta(): Record<string, unknown> | undefined {
     const { command, args } = resolveAgentCommandParts(
       this.options.agentCommand,
       this.options.agentArgv,
     );
-    return buildClaudeCodeOptionsMeta(
+    const meta = buildClaudeCodeOptionsMeta(
       this.options.sessionOptions,
       isClaudeAcpCommand(command, args),
     );
+    return advertisesAntigravitySystemPromptAppend(this.initResult?.agentCapabilities?._meta)
+      ? withAntigravitySystemPrompt(meta, this.options.sessionOptions?.systemPrompt)
+      : meta;
   }
 
   async createSession(
@@ -1213,7 +1308,7 @@ export class AcpClient {
         () =>
           connection.agent.request(methods.agent.session.new, {
             cwd: sessionCwd,
-            mcpServers: this.options.mcpServers ?? [],
+            mcpServers: this.sessionMcpServers(),
             _meta: this.sessionMeta(),
           }),
         authority,
@@ -1234,6 +1329,7 @@ export class AcpClient {
     this.loadedSessionId = result.sessionId;
     const configOptions = normalizeResponseConfigOptions(result);
     const models = modelStateFromSessionResponse({ configOptions, response: result });
+    this.loadedModelControl = { sessionId: result.sessionId, configId: models?.configId };
     await this.captureAgentDescendants(this.agent);
 
     return {
@@ -1256,6 +1352,9 @@ export class AcpClient {
     cwd = this.options.cwd,
     options: LoadSessionOptions = {},
   ): Promise<SessionLoadResult> {
+    if (this.isOpenClawAgent()) {
+      return await this.resumeSession(sessionId, cwd, options.authority);
+    }
     const connection = this.getConnection();
     const sessionCwd = await resolveAgentSessionCwd(cwd, this.options.agentCommand);
     assertControlAuthority(options.authority);
@@ -1270,7 +1369,7 @@ export class AcpClient {
           connection.agent.request(methods.agent.session.load, {
             sessionId,
             cwd: sessionCwd,
-            mcpServers: this.options.mcpServers ?? [],
+            mcpServers: this.sessionMcpServers(),
             _meta: this.sessionMeta(),
           }),
         options.authority,
@@ -1286,6 +1385,7 @@ export class AcpClient {
 
     this.loadedSessionId = sessionId;
     const result = toReconnectedSessionResult(response);
+    this.loadedModelControl = { sessionId, configId: result.models?.configId };
     await this.captureAgentDescendants(this.agent);
     return result;
   }
@@ -1296,6 +1396,12 @@ export class AcpClient {
     authority?: AcpControlAuthority,
   ): Promise<SessionResumeResult> {
     assertControlAuthority(authority);
+    const openClaw = this.isOpenClawAgent();
+    if (openClaw && !this.supportsResumeSession()) {
+      throw new Error(
+        "OpenClaw recovery requires session/resume support; update OpenClaw before resuming this session.",
+      );
+    }
     const connection = this.getConnection();
     const sessionCwd = await resolveAgentSessionCwd(cwd, this.options.agentCommand);
     const response = await this.runConnectionRequest(
@@ -1303,14 +1409,20 @@ export class AcpClient {
         connection.agent.request(methods.agent.session.resume, {
           sessionId,
           cwd: sessionCwd,
-          mcpServers: this.options.mcpServers ?? [],
-          _meta: this.sessionMeta(),
+          mcpServers: this.sessionMcpServers(),
+          _meta: openClaw
+            ? {
+                ...this.sessionMeta(),
+                ...openClawResumeMeta(sessionId, this.options.agentCommand, this.options.agentArgv),
+              }
+            : this.sessionMeta(),
         }),
       authority,
     );
 
     this.loadedSessionId = sessionId;
     const result = toReconnectedSessionResult(response);
+    this.loadedModelControl = { sessionId, configId: result.models?.configId };
     await this.captureAgentDescendants(this.agent);
     return result;
   }
@@ -1322,13 +1434,14 @@ export class AcpClient {
     onElicitation?: AcpElicitationHandler,
     onPermissionRequest?: AcpPermissionHandler,
     authority?: AcpControlAuthority,
+    options?: { steer?: boolean },
   ): Promise<PromptResponse> {
     const connection = this.getConnection();
     const normalizedPrompt = this.normalizePromptForAgent(prompt);
 
-    const previousActivePrompt = this.activePrompt;
-    const replacedOwners = this.pendingPromptOwners.filter(
-      (owner) => owner.sessionId === sessionId,
+    const { steered, previousActivePrompt, replacedOwners } = this.resolvePromptSuccession(
+      sessionId,
+      options?.steer === true,
     );
     const activePrompt = this.beginActivePrompt(
       sessionId,
@@ -1336,6 +1449,7 @@ export class AcpClient {
       onElicitation,
       onPermissionRequest,
       authority,
+      steered,
     );
 
     try {
@@ -1365,22 +1479,41 @@ export class AcpClient {
     }
   }
 
+  private resolvePromptSuccession(
+    sessionId: string,
+    steer: boolean,
+  ): {
+    steered?: ActivePromptState;
+    previousActivePrompt?: ActivePromptState;
+    replacedOwners: ActivePromptState[];
+  } {
+    const sessionOwners = this.pendingPromptOwners.filter((owner) => owner.sessionId === sessionId);
+    if (steer) {
+      return { steered: sessionOwners.at(-1), replacedOwners: [] };
+    }
+    return { previousActivePrompt: this.activePrompt, replacedOwners: sessionOwners };
+  }
+
   private beginActivePrompt(
     sessionId: string,
     onRequestWritten: (() => Promise<void> | void) | undefined,
     elicitationHandler: AcpElicitationHandler | undefined,
     permissionHandler: AcpPermissionHandler | undefined,
     authority: AcpControlAuthority | undefined,
+    steered?: ActivePromptState,
   ): ActivePromptState {
-    this.cancellingSessionIds.delete(sessionId);
+    if (!steered) {
+      this.cancellingSessionIds.delete(sessionId);
+    }
+    // A steer continues the steered prompt's turn, so open requests keep their owner.
     const active: ActivePromptState = {
       sessionId,
       onRequestWritten,
       authority,
       elicitationHandler,
       permissionHandler,
-      elicitationController: new AbortController(),
-      requestController: new AbortController(),
+      elicitationController: steered?.elicitationController ?? new AbortController(),
+      requestController: steered?.requestController ?? new AbortController(),
     };
     this.activePrompt = active;
     this.pendingPromptOwners.push(active);
@@ -1430,11 +1563,14 @@ export class AcpClient {
     const clearSession = !this.pendingPromptOwners.some(
       (candidate, index) => index > pendingIndex && candidate.sessionId === active.sessionId,
     );
-    if (this.activePrompt === active) {
-      this.activePrompt = undefined;
-    }
     if (pendingIndex >= 0) {
       this.pendingPromptOwners.splice(pendingIndex, 1);
+    }
+    const continuation = this.pendingPromptOwners.findLast(
+      (candidate) => candidate.requestController === active.requestController,
+    );
+    if (this.activePrompt === active) {
+      this.activePrompt = continuation;
     }
     let permissionController: AbortController | undefined;
     if (clearSession) {
@@ -1443,16 +1579,24 @@ export class AcpClient {
       this.promptPermissionFailures.delete(active.sessionId);
     }
     // Finish bookkeeping before callbacks can admit another prompt or permission request.
-    active.elicitationController.abort();
-    active.requestController.abort();
+    if (!continuation) {
+      active.elicitationController.abort();
+      active.requestController.abort();
+    }
     permissionController?.abort();
   }
 
   private normalizePromptForAgent(prompt: PromptInput | string): PromptInput {
-    const normalizedPrompt = typeof prompt === "string" ? textPrompt(prompt) : prompt;
+    const agentCapabilities = this.initResult?.agentCapabilities;
+    const normalizedPrompt = (typeof prompt === "string" ? textPrompt(prompt) : prompt).filter(
+      (block) =>
+        block.type !== "image" ||
+        block._meta?.["ai.openclaw/optional"] !== true ||
+        agentCapabilities?.promptCapabilities?.image === true,
+    );
     const unsupportedPromptContent = getUnsupportedPromptContentMessage(
       normalizedPrompt,
-      this.initResult?.agentCapabilities,
+      agentCapabilities,
     );
     if (unsupportedPromptContent) {
       throw new UnsupportedPromptContentError(unsupportedPromptContent);
@@ -1646,6 +1790,27 @@ export class AcpClient {
     await cancellation;
   }
 
+  async steer(
+    sessionId: string,
+    prompt: PromptInput | string,
+    authority?: AcpControlAuthority,
+  ): Promise<string | undefined> {
+    const connection = this.getConnection();
+    const response = await this.runConnectionRequest(
+      () =>
+        connection.agent.request<Record<string, unknown>, Record<string, unknown>>(
+          SESSION_STEERING_METHOD,
+          {
+            sessionId,
+            prompt: this.normalizePromptForAgent(prompt),
+            _meta: { steering: { idleBehavior: "promptRequired" } },
+          },
+        ),
+      authority,
+    );
+    return typeof response?.outcome === "string" ? response.outcome : undefined;
+  }
+
   async closeSession(sessionId: string): Promise<void> {
     const connection = this.getConnection();
     this.cancellingSessionIds.add(sessionId);
@@ -1665,6 +1830,21 @@ export class AcpClient {
     return await this.runConnectionRequest(() =>
       connection.agent.request(methods.agent.session.list, params),
     );
+  }
+
+  async forkSession(sessionId: string, cwd = this.options.cwd): Promise<ForkSessionResponse> {
+    const connection = this.getConnection();
+    const sessionCwd = await resolveAgentSessionCwd(cwd, this.options.agentCommand);
+    const response = await this.runConnectionRequest(() =>
+      connection.agent.request(methods.agent.session.fork, {
+        sessionId,
+        cwd: sessionCwd,
+        mcpServers: this.sessionMcpServers(),
+        _meta: this.sessionMeta(),
+      }),
+    );
+    this.loadedSessionId = response.sessionId;
+    return response;
   }
 
   async requestCancelActivePrompt(): Promise<boolean> {
@@ -1773,9 +1953,19 @@ export class AcpClient {
     } catch (error) {
       failures.push(error);
     }
+    // A launcher that never reports its spawn keeps custody for a late child but
+    // cannot hold teardown past the cleanup budget.
+    const budget = new AbortController();
     const retired = await Promise.allSettled(
-      owned.map((child) => this.terminateAgentProcess(child)),
-    );
+      owned.map((child) =>
+        child.pid === undefined
+          ? Promise.race([
+              this.terminateAgentProcess(child),
+              delay(AGENT_CLEANUP_BUDGET_MS, undefined, { signal: budget.signal }),
+            ])
+          : this.terminateAgentProcess(child),
+      ),
+    ).finally(() => budget.abort());
     for (const result of retired) {
       if (result.status === "rejected") {
         failures.push(result.reason);
@@ -1837,14 +2027,18 @@ export class AcpClient {
   }
 
   private terminateAgentProcess(child: ChildProcess): Promise<void> {
-    if (child.pid === undefined) {
-      this.agentDescendants.get(child)?.retire();
-      this.detachAgentHandles(child, true);
-      return Promise.resolve();
-    }
     let cleanup = this.agentCleanups.get(child);
     if (!cleanup) {
-      cleanup = Promise.resolve().then(() => this.cleanupAgentProcess(child));
+      // A host launcher can publish the PID after a probe deadline or close; retire
+      // descendant custody only once the spawn outcome is known.
+      cleanup = (this.pendingSpawns.get(child) ?? Promise.resolve()).then(async () => {
+        if (child.pid === undefined) {
+          this.agentDescendants.get(child)?.retire();
+          this.detachAgentHandles(child, true);
+          return;
+        }
+        await this.cleanupAgentProcess(child);
+      });
       this.agentCleanups.set(child, cleanup);
     }
     return cleanup;
@@ -2147,7 +2341,8 @@ export class AcpClient {
       .pop()
       ?.replace(/\.(cmd|exe|ps1)$/iu, "")
       .toLowerCase();
-    return executable === "grok" && args[0] === "agent" && args[1] === "stdio";
+    const transport = args[1] === "--no-leader" ? args[2] : args[1];
+    return executable === "grok" && args[0] === "agent" && transport === "stdio";
   }
 
   private async authenticateIfRequired(
@@ -2193,10 +2388,8 @@ export class AcpClient {
 
     // Antigravity encodes questions as permissions, with answers marked allow_once.
     // Neither permission policies nor the host's allow/reject API can answer them.
-    if (
-      this.initResult?.agentInfo?.name === "antigravity-acp" &&
-      params.toolCall.toolCallId.startsWith("interaction_")
-    ) {
+    // Its servers report different agent names, so only the tool-call prefix identifies them.
+    if (params.toolCall.toolCallId.startsWith("interaction_")) {
       const response = this.handleModePermissionError(
         params.sessionId,
         new PermissionPromptUnavailableError(
@@ -2257,7 +2450,7 @@ export class AcpClient {
       );
     const outcome = await raceWithAbort(signal, handlerAttempt);
 
-    if (this.activePrompt !== active) {
+    if (!this.isCurrentElicitationOwner(active)) {
       return cancelledElicitationResponse(ELICITATION_CANCEL_MESSAGES.inactive);
     }
     if (!outcome || signal.aborted) {
@@ -2267,6 +2460,10 @@ export class AcpClient {
       return cancelledElicitationResponse(ELICITATION_CANCEL_MESSAGES.unavailable);
     }
     return outcome.response;
+  }
+
+  private isCurrentElicitationOwner(active: ActivePromptState): boolean {
+    return this.activePrompt?.elicitationController === active.elicitationController;
   }
 
   private resolveElicitationOwner(

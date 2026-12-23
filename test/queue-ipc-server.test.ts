@@ -23,6 +23,7 @@ test("SessionQueueOwner handles control requests and nextTask timeouts", async (
         cancelled += 1;
         return true;
       },
+      steerPrompt: async () => {},
       closeSession: async () => {
         closeSessionCalls += 1;
         return true;
@@ -152,6 +153,7 @@ test("SessionQueueOwner enqueues fire-and-forget prompts and rejects invalid own
       lease,
       {
         cancelPrompt: async () => false,
+        steerPrompt: async () => {},
         closeSession: async () => false,
         setSessionMode: async () => {
           // no-op
@@ -175,16 +177,15 @@ test("SessionQueueOwner enqueues fire-and-forget prompts and rejects invalid own
       const promptSocket = await connectSocket(lease.socketPath);
       const promptLines = readline.createInterface({ input: promptSocket });
       const promptIterator = promptLines[Symbol.asyncIterator]();
-      promptSocket.write(
-        `${JSON.stringify({
-          type: "submit_prompt",
-          requestId: "req-submit",
-          ownerGeneration: lease.ownerGeneration,
-          message: "hello from queue",
-          permissionMode: "approve-reads",
-          waitForCompletion: false,
-        })}\n`,
-      );
+      const request = JSON.stringify({
+        type: "submit_prompt",
+        requestId: "req-submit",
+        ownerGeneration: lease.ownerGeneration,
+        message: "hello from queue",
+        permissionMode: "approve-reads",
+        waitForCompletion: false,
+      });
+      promptSocket.write(` \r\n${request}\n${request}\n`);
 
       const accepted = (await nextJsonLine(promptIterator)) as {
         type: string;
@@ -264,6 +265,7 @@ test(
           lease,
           {
             cancelPrompt: async () => false,
+            steerPrompt: async () => {},
             closeSession: async () => false,
             setSessionMode: async () => {},
             setSessionModel: async () => undefined,

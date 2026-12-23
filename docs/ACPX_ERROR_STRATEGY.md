@@ -73,6 +73,7 @@ JSON-RPC response; the CLI does not emit a separate `type: "error"` envelope.
 ## Top-level `acpx` codes
 
 - `NO_SESSION`: session missing/invalid (including ACP resource-not-found).
+  A local lookup that finds no saved session for the requested name or cwd (`sessions show`, `history`, `close`, `watch`) stays `RUNTIME`; its message carries user-chosen text, so it is never matched as session-not-found.
 - `TIMEOUT`: local timeout wrappers fired.
 - `PERMISSION_DENIED`: permission request denied/cancelled by policy/user.
 - `PERMISSION_PROMPT_UNAVAILABLE`: non-interactive prompt policy is `fail` and prompt cannot be shown.
@@ -92,7 +93,8 @@ Agent-spawn policy:
 - use `detailCode=AGENT_SPAWN_ENOENT` when process creation fails with `ENOENT`
 - describe the missing launch path without assuming it is always the command binary; the executable, interpreter, or working directory may be absent
 - add best-effort observations from the prepared command, working directory, and child environment; retain the checklist when lookup is inconclusive, including an existing wrapper with a missing interpreter
-- leave non-`ENOENT` spawn failures on the generic runtime path
+- describe an `ENOTDIR` spawn failure (a regular file used as the working directory) the same way, without the `AGENT_SPAWN_ENOENT` detail code
+- leave other spawn failures on the generic runtime path
 
 ## Queue detail codes (initial set)
 

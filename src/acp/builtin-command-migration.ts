@@ -12,6 +12,7 @@ export const LEGACY_AGENT_COMMANDS: Readonly<Record<string, readonly string[]>> 
     "npx pi-acp@^0.0.26",
     "npx pi-acp@^0.0.31",
     "npx pi-acp@^0.0.33",
+    "npx --package=pi-acp@^0.0.33 -- pi-acp",
   ],
   codex: [
     "npx @zed-industries/codex-acp",
@@ -22,6 +23,7 @@ export const LEGACY_AGENT_COMMANDS: Readonly<Record<string, readonly string[]>> 
     "npx -y @agentclientprotocol/codex-acp@^0.0.44",
     "npx -y @agentclientprotocol/codex-acp@^1.1.4",
     "npx -y @agentclientprotocol/codex-acp@^1.1.5",
+    "npx -y --package=@agentclientprotocol/codex-acp@^1.1.5 -- codex-acp",
   ],
   claude: [
     "npx @zed-industries/claude-agent-acp",
@@ -40,6 +42,7 @@ export const LEGACY_AGENT_COMMANDS: Readonly<Record<string, readonly string[]>> 
     "npx -y @agentclientprotocol/claude-agent-acp@^0.76.0",
     "npx -y @agentclientprotocol/claude-agent-acp@^0.81.2",
     "npx -y @agentclientprotocol/claude-agent-acp@^0.95.0",
+    "npx -y --package=@agentclientprotocol/claude-agent-acp@^0.95.0 -- claude-agent-acp",
     "npm exec @agentclientprotocol/claude-agent-acp@^0.25.0",
     "npm exec @agentclientprotocol/claude-agent-acp@^0.31.0",
     "npm exec @agentclientprotocol/claude-agent-acp@^0.36.1",
@@ -47,11 +50,16 @@ export const LEGACY_AGENT_COMMANDS: Readonly<Record<string, readonly string[]>> 
     "npm exec @agentclientprotocol/claude-agent-acp@^0.60.0",
     "npm exec @agentclientprotocol/claude-agent-acp@^0.76.0",
     "npm exec @agentclientprotocol/claude-agent-acp@^0.81.2",
+    "npm exec @agentclientprotocol/claude-agent-acp@^0.95.0",
   ],
   gemini: ["gemini", "gemini --experimental-acp"],
   kilocode: ["npx -y @kilocode/cli acp"],
   kiro: ["kiro-cli acp"],
-  mux: ["npx -y mux@^0.27.0 acp", "npx -y mux@^0.28.0 acp"],
+  mux: [
+    "npx -y mux@^0.27.0 acp",
+    "npx -y mux@^0.28.0 acp",
+    "npx -y --package=mux@^0.28.0 -- mux acp",
+  ],
   opencode: ["npx opencode-ai", "npx -y opencode-ai acp"],
 };
 

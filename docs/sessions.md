@@ -163,6 +163,10 @@ acpx codex sessions prune --before 2026-01-01
 acpx codex sessions prune --include-history
 ```
 
+Use a calendar date such as `2026-01-01` or an ISO timestamp such as
+`2026-01-01T00:00:00Z` for `--before`. An impossible date such as
+`2026-02-30` exits with code 2 before deleting any records or history.
+
 Output:
 
 - `text` — summary plus the pruned ids and close/last-used time
@@ -309,7 +313,9 @@ to recover a persistent session handle after restart. It returns `undefined` whe
 the record is absent, and does not start an agent or change the record. Existing
 closed records remain available. The handle uses the record's working directory
 and session identities. `getStatus({ handle }).lastRequestId` reports the last
-host request admitted to that session.
+host request admitted to that session. `details.title`, when present, is the title supplied by the agent.
+If the first prompt finishes without a pushed title, the in-process runtime checks the first page of
+the agent’s session list in that working directory. Reading status does not contact the agent.
 
 Compatible persistent `ensureSession()` calls can reuse a session during a turn;
 they keep its original creation options and do not rewrite live conversation
@@ -352,6 +358,21 @@ For temporary model inspection, use `ensureSession({ mode: "oneshot", ... })`,
 Close requests ACP `session/close` and marks the host record closed for reset on
 the next ensure. It does not delete that record or promise removal of an agent's
 private session files.
+
+Closed records stay in the store until the host removes them. A store from
+`createFileSessionStore({ stateDir })` applies the `sessions prune` rules to
+its own `<stateDir>/sessions` directory:
+
+```ts
+const store = createFileSessionStore({ stateDir });
+const { pruned, bytesFreed } = await store.prune({ olderThanMs: 30 * 24 * 60 * 60 * 1000 });
+```
+
+`prune()` deletes only closed records whose close time, or last-used time for
+older records, is before the cutoff. Pass `before: Date` or `olderThanMs`;
+omitting both selects every closed record. An invalid date or a negative or
+non-finite age rejects with `ACP_INVALID_RUNTIME_OPTION`. Open records are never removed. Pass
+`dryRun: true` to preview. It does not touch `~/.acpx/sessions`.
 
 ## See also
 

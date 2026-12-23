@@ -1,5 +1,9 @@
 import type { AcpClient } from "../../acp/client.js";
-import { resolveRequestedConfigOption, resolveRequestedModelId } from "../../acp/model-support.js";
+import {
+  modelSelectorValue,
+  resolveRequestedConfigOption,
+  resolveRequestedModelId,
+} from "../../acp/model-support.js";
 import type { AcpControlAuthority } from "../../async-control.js";
 import { applyLifecycleSnapshotToRecord } from "../../runtime/engine/lifecycle.js";
 import { connectAndLoadSession } from "../../runtime/engine/reconnect.js";
@@ -89,8 +93,16 @@ export function createOwnedSessionControls(options: OwnedControlOptions): QueueO
         deadline,
       );
     },
-    setSessionConfigOption: async (configId, value, deadline) => {
+    setSessionConfigOption: async (configId, requestedValue, deadline, normalizeModelSelector) => {
       const models = advertisedModelState(options.record.acpx);
+      const value = modelSelectorValue({
+        configId,
+        value: requestedValue,
+        modelConfigId: models
+          ? models.configId
+          : options.client.liveModelConfigId(options.sessionId()),
+        normalizeModelSelector,
+      });
       const { modelConfigId, resolvedValue } = resolveRequestedConfigOption({
         configId,
         value,
@@ -173,12 +185,14 @@ async function runIdleControlWithRecord<T>(
   });
   deadline.timeoutSignal.addEventListener("abort", onAbort, { once: true });
   let connected = false;
+  let skippedReplay = false;
   let completed = false;
   try {
-    await connectAndLoadSession({
+    const loaded = await connectAndLoadSession({
       client,
       record,
       resumePolicy: "same-session-only",
+      replacingMode: options.replacingMode,
       replacingConfigOption: options.replacingConfigOption,
       timeoutMs: deadline.remainingMs,
       authority: deadline.authority,
@@ -193,6 +207,11 @@ async function runIdleControlWithRecord<T>(
       },
     });
     connected = true;
+    // A reconnect that skipped the preference being replaced is only fully
+    // configured once the replacement is accepted; otherwise it must not be reused.
+    skippedReplay =
+      !loaded.reusingLoadedSession &&
+      (options.replacingMode === true || options.replacingConfigOption !== undefined);
     deadline.assertActive();
     const value = await invoke(controls, deadline);
     completed = true;
@@ -200,7 +219,7 @@ async function runIdleControlWithRecord<T>(
   } finally {
     deadline.timeoutSignal.removeEventListener("abort", onAbort);
     try {
-      if (!connected) {
+      if (!connected || (skippedReplay && !completed)) {
         await retire();
       }
       await retirement;
