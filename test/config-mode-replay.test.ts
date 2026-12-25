@@ -8,6 +8,8 @@ import { AcpClient } from "../src/acp/client.js";
 import { connectAndLoadSession } from "../src/runtime/engine/reconnect.js";
 import { applyConfigOptionSelection } from "../src/session/config-options.js";
 import { createOwnedSessionControls } from "../src/session/execution/owned-controls.js";
+import { parseSessionRecord, serializeSessionRecordForDisk } from "../src/session/persistence.js";
+import type { SessionRecord } from "../src/types.js";
 import { makeSessionRecord } from "./runtime-test-helpers.js";
 
 function selectOption(id: string, currentValue: string, category?: string): SessionConfigOption {
@@ -50,6 +52,8 @@ function fixture(t: TestContext, connection: Connection, configId = "mode") {
   let failure: Error | undefined;
   let acceptsLegacyMode = false;
   let checkpoints = 0;
+  let checkpointFailure: Error | undefined;
+  const checkpointedStates: Array<SessionRecord["acpx"]> = [];
   const initialState = {
     ...configResponse(configId, "auto"),
     configOptionsPresent: true,
@@ -96,6 +100,14 @@ function fixture(t: TestContext, connection: Connection, configId = "mode") {
     sessionId: () => record.acpSessionId,
     checkpoint: async () => {
       checkpoints++;
+      if (checkpointFailure) {
+        throw checkpointFailure;
+      }
+      const restored = parseSessionRecord(
+        JSON.parse(JSON.stringify(serializeSessionRecordForDisk(record))),
+      );
+      assert.ok(restored, "checkpoint must reconstruct a valid session record");
+      checkpointedStates.push(restored.acpx);
     },
     retire: async () => {
       assert.fail("ordinary acknowledged/rejected control must not retire the client");
@@ -105,8 +117,12 @@ function fixture(t: TestContext, connection: Connection, configId = "mode") {
     record,
     calls,
     controls,
+    checkpointedStates,
     get checkpoints() {
       return checkpoints;
+    },
+    rejectCheckpoint(error: Error | undefined) {
+      checkpointFailure = error;
     },
     rejectConfig(error: Error) {
       failure = error;
@@ -385,4 +401,45 @@ test("a Fast acknowledgement does not change the pending Ultrafast key", () => {
   assert.equal(combined.desired_config_options?.["ultrafast-mode"], "on");
   assert.equal(pending.pending_codex_speed, "ultrafast-mode");
   assert.equal(pending.desired_config_options?.["ultrafast-mode"], "off");
+});
+
+test("accepted config remains acknowledged in memory when checkpoint fails", async (t) => {
+  const f = fixture(t, "load");
+  const failure = new Error("checkpoint unavailable");
+  f.rejectCheckpoint(failure);
+  await assert.rejects(
+    f.controls.setSessionConfigOption("mode", "plan"),
+    (error) => error === failure,
+  );
+  assert.deepEqual(f.calls, [
+    {
+      method: "session/set_config_option",
+      sessionId: "previous-session",
+      key: "mode",
+      value: "plan",
+    },
+  ]);
+  assert.deepEqual(f.record.acpx?.desired_config_options, { mode: "review" });
+  assert.equal(f.checkpoints, 1);
+});
+
+test("a subsequent checkpoint retains an earlier acknowledged preference", async (t) => {
+  const f = fixture(t, "load");
+  f.rejectCheckpoint(new Error("transient checkpoint failure"));
+  await assert.rejects(f.controls.setSessionConfigOption("mode", "plan"), {
+    message: "transient checkpoint failure",
+  });
+  f.rejectCheckpoint(undefined);
+  f.acceptLegacyMode();
+  await f.controls.setSessionMode("legacy-plan");
+  assert.deepEqual(f.record.acpx?.desired_config_options, { mode: "review" });
+  assert.equal(f.record.acpx?.desired_mode_id, "legacy-plan");
+  assert.equal(f.checkpoints, 2);
+  assert.equal(f.checkpointedStates.length, 1);
+  assert.deepEqual(f.checkpointedStates[0]?.desired_config_options, { mode: "review" });
+  assert.equal(f.checkpointedStates[0]?.desired_mode_id, "legacy-plan");
+  assert.deepEqual(
+    f.calls.map((call) => call.method),
+    ["session/set_config_option", "session/set_mode"],
+  );
 });
