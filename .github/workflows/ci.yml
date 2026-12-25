@@ -3,7 +3,7 @@ name: CI
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, "feat/rara-flow-r001"]
   pull_request:
     branches: [main]
 

@@ -1,0 +1,21 @@
+name: RaRa format diagnostic
+on:
+  push:
+    branches: [feat/rara-flow-r001]
+    paths: [".github/workflows/rara-format-diagnostic.yml"]
+permissions:
+  contents: read
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: "1.5.0"
+      - name: Derive exact formatter patch
+        run: |
+          bun fmt --no-script examples/flows/rara-handoff.flow.ts
+          git diff -- examples/flows/rara-handoff.flow.ts
