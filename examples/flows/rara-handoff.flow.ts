@@ -6,7 +6,7 @@ type Handoff = {
   candidate_revision: string;
   work_key: string;
   authority: string;
-  source_mutation_authorized: boolean;
+  source_mutation_authorized: unknown;
 };
 
 function validate(input: unknown): Handoff {
