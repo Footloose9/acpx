@@ -13,7 +13,9 @@ function validate(input: unknown): Handoff {
   const h = input as Handoff;
   if (
     !h ||
-    !/^Footloose9\/(acpx|agent-conformance-lab|clawmas-repository-archaeologist|hyperfabric-evolution|pro-se-legal-assistant|scientia-universalis)$/i.test(h.repository) ||
+    !/^Footloose9\/(acpx|agent-conformance-lab|clawmas-repository-archaeologist|hyperfabric-evolution|pro-se-legal-assistant|scientia-universalis)$/i.test(
+      h.repository,
+    ) ||
     !/^[a-f0-9]{40}$/.test(h.target_revision) ||
     !/^[a-f0-9]{40}$/.test(h.candidate_revision) ||
     !/^[a-f0-9]{64}$/.test(h.work_key) ||
