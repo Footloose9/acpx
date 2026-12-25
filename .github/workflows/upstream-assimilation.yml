@@ -4,6 +4,11 @@ on:
     branches: [integration/upstream-20261225]
     paths: [.github/workflows/upstream-assimilation.yml]
   workflow_dispatch:
+    inputs:
+      upstream_revision:
+        description: Exact reviewed upstream commit (empty means observation only)
+        required: false
+        type: string
 permissions:
   contents: write
 jobs:
@@ -14,14 +19,32 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: true
-      - name: Trial pinned upstream merge
+      - name: Observe upstream and trial explicitly selected revision
         shell: bash
+        env:
+          REQUESTED_REVISION: ${{ inputs.upstream_revision }}
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/assimilation"
           out="$RUNNER_TEMP/assimilation"
           git fetch --no-tags https://github.com/openclaw/acpx.git main
-          upstream=8abf89b66e757bc1f7a89cfbbaed7e31c57d0a1b
+          observed=$(git rev-parse FETCH_HEAD)
+          git rev-parse HEAD > "$out/fork.txt"
+          printf '%s\n' "$observed" > "$out/observed-upstream.txt"
+          git rev-list --left-right --count HEAD..."$observed" > "$out/divergence.txt"
+          if [[ -z "$REQUESTED_REVISION" ]]; then
+            if git merge-base --is-ancestor "$observed" HEAD; then
+              echo already_assimilated > "$out/status.txt"
+            else
+              echo upstream_review_required > "$out/status.txt"
+              git log --format='%H %s' HEAD.."$observed" > "$out/upstream-commits.txt"
+            fi
+            cat "$out/status.txt" "$out/divergence.txt"
+            exit 0
+          fi
+          [[ "$REQUESTED_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          test "$GITHUB_REF" = refs/heads/integration/upstream-20261225
+          upstream="$REQUESTED_REVISION"
           git merge-base --is-ancestor "$upstream" FETCH_HEAD
           if git merge-base --is-ancestor "$upstream" HEAD; then
             git rev-parse HEAD > "$out/fork.txt"
