@@ -38,7 +38,9 @@ function validate(input: unknown): Handoff {
   const source_mutation_authorized = ownData(input, "source_mutation_authorized");
   if (
     typeof repository !== "string" ||
-    !/^Footloose9\/(acpx|agent-conformance-lab|clawmas-repository-archaeologist|hyperfabric-evolution|pro-se-legal-assistant|scientia-universalis)(?![\s\S])/i.test(repository) ||
+    !/^Footloose9\/(acpx|agent-conformance-lab|clawmas-repository-archaeologist|hyperfabric-evolution|pro-se-legal-assistant|scientia-universalis)(?![\s\S])/i.test(
+      repository,
+    ) ||
     typeof target_revision !== "string" ||
     !/^[a-f0-9]{40}(?![\s\S])/.test(target_revision) ||
     typeof candidate_revision !== "string" ||
@@ -50,7 +52,14 @@ function validate(input: unknown): Handoff {
   ) {
     throw new Error("Invalid RaRa proposal");
   }
-  return { repository, target_revision, candidate_revision, work_key, authority, source_mutation_authorized };
+  return {
+    repository,
+    target_revision,
+    candidate_revision,
+    work_key,
+    authority,
+    source_mutation_authorized,
+  };
 }
 
 export default defineFlow({
