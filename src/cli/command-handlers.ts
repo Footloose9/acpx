@@ -152,13 +152,6 @@ function buildSessionStartOptions(params: {
   };
 }
 
-function resolveSessionListFilterCwd(
-  flags: Pick<SessionsListFlags, "filterCwd">,
-  agentCwd: string,
-): string | undefined {
-  return flags.filterCwd ? path.resolve(agentCwd, flags.filterCwd) : undefined;
-}
-
 async function printLocalSessionsList(
   agentCommand: string,
   filterCwd: string | undefined,
@@ -696,26 +689,38 @@ async function tryListAgentSessions(
   flags: SessionsListFlags,
   globalFlags: ReturnType<typeof resolveGlobalFlags>,
   config: ResolvedAcpxConfig,
-): Promise<SessionListResult | "spawn-failed"> {
+): Promise<SessionListResult> {
   const permissionMode = resolvePermissionMode(globalFlags, config.defaultPermissions);
   const permissionPolicy = await resolvePermissionPolicyFromFlags(globalFlags);
   const { listAgentSessions } = await loadSessionModule();
   try {
-    return await listAgentSessions({
+    const result = await listAgentSessions({
       ...sessionConnectionOptions(globalFlags, config, agent),
       agentCommand: agent.agentCommand,
       agentArgv: agent.agentArgv,
       cwd: agent.cwd,
       cursor: flags.cursor,
-      filterCwd: resolveSessionListFilterCwd(flags, agent.cwd),
+      filterCwd: flags.filterCwd,
       permissionMode,
       permissionPolicy,
     });
-  } catch (error) {
-    if (error instanceof AgentSpawnError) {
-      return "spawn-failed";
+    if (!result && (flags.cursor || flags.filterCwd)) {
+      throw new Error(
+        "The agent does not advertise sessionCapabilities.list. Use --local without --cursor to list saved sessions.",
+      );
     }
-    throw error;
+    return result;
+  } catch (error) {
+    if (!(error instanceof AgentSpawnError)) {
+      throw error;
+    }
+    if (flags.cursor) {
+      throw new AcpxOperationalError(
+        "The agent failed to start. Use --local without --cursor to list saved sessions.",
+        { cause: error, detailCode: error.detailCode },
+      );
+    }
+    return undefined;
   }
 }
 
@@ -728,42 +733,37 @@ export async function handleSessionsList(
   const listFlags = resolveSessionsListFlags(flags, command);
   const globalFlags = resolveGlobalFlags(command, config);
   const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
-  const filterCwd = resolveSessionListFilterCwd(listFlags, agent.cwd);
-
-  if (listFlags.local) {
-    if (listFlags.cursor) {
-      throw new InvalidArgumentError("--cursor cannot be combined with --local");
-    }
-    await printLocalSessionsList(agent.agentCommand, filterCwd, globalFlags.format);
-    return;
+  const filterCwd = listFlags.filterCwd ? path.resolve(agent.cwd, listFlags.filterCwd) : undefined;
+  if (listFlags.local && listFlags.cursor) {
+    throw new InvalidArgumentError("--cursor cannot be combined with --local");
   }
 
-  const [result, { printAgentSessionsByFormat }] = await Promise.all([
-    tryListAgentSessions(agent, listFlags, globalFlags, config),
-    loadOutputRenderModule(),
-  ]);
-
-  if (!result || result === "spawn-failed") {
-    if (result !== "spawn-failed" && (listFlags.cursor || listFlags.filterCwd)) {
-      throw new Error(
-        `Agent command "${agent.agentCommand}" does not advertise sessionCapabilities.list; cannot use agent-side session/list filters`,
-      );
+  if (!listFlags.local) {
+    const result = await tryListAgentSessions(
+      agent,
+      { ...listFlags, filterCwd },
+      globalFlags,
+      config,
+    );
+    if (result) {
+      const { printAgentSessionsByFormat } = await loadOutputRenderModule();
+      printAgentSessionsByFormat(result, globalFlags.format);
+      return;
     }
-    await printLocalSessionsList(agent.agentCommand, undefined, globalFlags.format);
-    return;
   }
 
-  printAgentSessionsByFormat(result, globalFlags.format);
+  await printLocalSessionsList(agent.agentCommand, filterCwd, globalFlags.format);
 }
 
 export async function handleSessionsClose(
   explicitAgentName: string | undefined,
-  sessionName: string | undefined,
+  name: string | undefined,
   command: Command,
   config: ResolvedAcpxConfig,
 ): Promise<void> {
   const globalFlags = resolveGlobalFlags(command, config);
   const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
+  const sessionName = resolveSessionNameFromFlags({ session: name }, command);
   const [{ closeSession }, { printClosedSessionByFormat }] = await Promise.all([
     loadSessionModule(),
     loadOutputRenderModule(),
@@ -793,13 +793,14 @@ export async function handleSessionsNew(
   const permissionMode = resolvePermissionMode(globalFlags, config.defaultPermissions);
   const permissionPolicy = await resolvePermissionPolicyFromFlags(globalFlags);
   const agent = resolveSessionAgentInvocation(explicitAgentName, globalFlags, config);
+  const name = resolveSessionNameFromFlags({ session: flags.name }, command);
   const [{ createSession, closeSession }, { printCreatedSessionBanner, printNewSessionByFormat }] =
     await Promise.all([loadSessionModule(), loadOutputRenderModule()]);
 
   const replaced = await findSession({
     agentCommand: agent.agentCommand,
     cwd: agent.cwd,
-    name: flags.name,
+    name,
   });
 
   const resumesSameRecord = replaced != null && replaced.acpxRecordId === flags.resumeSession;
@@ -807,7 +808,7 @@ export async function handleSessionsNew(
   const created = await createSession(
     buildSessionStartOptions({
       agent,
-      flags,
+      flags: { ...flags, name },
       globalFlags,
       config,
       permissionMode,
@@ -815,10 +816,8 @@ export async function handleSessionsNew(
     }),
   );
 
-  if (replaced) {
-    if (!resumesSameRecord) {
-      await closeSession(replaced.acpxRecordId);
-    }
+  if (replaced && !resumesSameRecord) {
+    await closeSession(replaced.acpxRecordId);
     if (globalFlags.verbose) {
       process.stderr.write(`[acpx] soft-closed prior session: ${replaced.acpxRecordId}\n`);
     }
@@ -832,7 +831,7 @@ export async function handleSessionsNew(
   );
 
   if (globalFlags.verbose) {
-    const scope = flags.name ? `named session "${flags.name}"` : "cwd session";
+    const scope = name ? `named session "${name}"` : "cwd session";
     process.stderr.write(`[acpx] created ${scope}: ${created.acpxRecordId}\n`);
   }
 
@@ -849,12 +848,13 @@ export async function handleSessionsEnsure(
   const permissionMode = resolvePermissionMode(globalFlags, config.defaultPermissions);
   const permissionPolicy = await resolvePermissionPolicyFromFlags(globalFlags);
   const agent = resolveSessionAgentInvocation(explicitAgentName, globalFlags, config);
+  const name = resolveSessionNameFromFlags({ session: flags.name }, command);
   const [{ ensureSession }, { printCreatedSessionBanner, printEnsuredSessionByFormat }] =
     await Promise.all([loadSessionModule(), loadOutputRenderModule()]);
   const result = await ensureSession(
     buildSessionStartOptions({
       agent,
-      flags,
+      flags: { ...flags, name },
       globalFlags,
       config,
       permissionMode,
@@ -1029,12 +1029,13 @@ function printSessionHistoryByFormat(
 
 export async function handleSessionsShow(
   explicitAgentName: string | undefined,
-  sessionName: string | undefined,
+  name: string | undefined,
   command: Command,
   config: ResolvedAcpxConfig,
 ): Promise<void> {
   const globalFlags = resolveGlobalFlags(command, config);
   const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
+  const sessionName = resolveSessionNameFromFlags({ session: name }, command);
   const record = await findScopedSessionOrThrow(agent, sessionName);
 
   printSessionDetailsByFormat(record, globalFlags.format);
@@ -1042,13 +1043,14 @@ export async function handleSessionsShow(
 
 export async function handleSessionsHistory(
   explicitAgentName: string | undefined,
-  sessionName: string | undefined,
+  name: string | undefined,
   flags: SessionsHistoryFlags,
   command: Command,
   config: ResolvedAcpxConfig,
 ): Promise<void> {
   const globalFlags = resolveGlobalFlags(command, config);
   const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
+  const sessionName = resolveSessionNameFromFlags({ session: name }, command);
   const record = await findScopedSessionOrThrow(agent, sessionName);
 
   printSessionHistoryByFormat(record, flags.limit, globalFlags.format);
@@ -1083,13 +1085,14 @@ export async function handleSessionsWatch(
 
 export async function handleSessionsExport(
   explicitAgentName: string | undefined,
-  sessionName: string | undefined,
+  name: string | undefined,
   flags: SessionsExportFlags,
   command: Command,
   config: ResolvedAcpxConfig,
 ): Promise<void> {
   const globalFlags = resolveGlobalFlags(command, config);
   const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
+  const sessionName = resolveSessionNameFromFlags({ session: name }, command);
   const cwd = flags.sourceCwd ? path.resolve(agent.cwd, flags.sourceCwd) : agent.cwd;
 
   await exportSession(
@@ -1160,6 +1163,14 @@ export async function handleSessionsPrune(
   command: Command,
   config: ResolvedAcpxConfig,
 ): Promise<void> {
+  if (resolveSessionNameFromFlags({}, command)) {
+    throw new InvalidArgumentError(
+      "sessions prune applies to all names. Remove -s or --session to continue.",
+    );
+  }
+  if (flags.before && flags.olderThan != null) {
+    throw new InvalidArgumentError("Use only one of --before or --older-than");
+  }
   const globalFlags = resolveGlobalFlags(command, config);
   const agent = resolveAgentInvocation(explicitAgentName, globalFlags, config);
   const [{ pruneSessions }, { printPruneResultByFormat }] = await Promise.all([

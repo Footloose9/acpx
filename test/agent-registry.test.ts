@@ -213,10 +213,10 @@ test("claude built-in uses the current ACP adapter package range", () => {
 });
 
 test("npm-backed built-ins use current adapter package ranges", () => {
-  assert.equal(BUILT_IN_AGENT_PACKAGES.codex.packageRange, "^2.14.1");
+  assert.equal(BUILT_IN_AGENT_PACKAGES.codex.packageRange, "^2.16.0");
   assert.equal(
     AGENT_REGISTRY.codex,
-    "npx -y --package=@agentclientprotocol/codex-acp@^2.14.1 -- codex-acp",
+    "npx -y --package=@agentclientprotocol/codex-acp@^2.16.0 -- codex-acp",
   );
   assert.equal(AGENT_REGISTRY.pi, "npx --package=pi-acp@^0.0.36 -- pi-acp");
 });
@@ -282,7 +282,8 @@ test("resolvePackageExecBuiltInAgentLaunch bridges built-ins through the current
       npmCliPath,
       "exec",
       "--yes",
-      `--package=${BUILT_IN_AGENT_PACKAGES.codex.packageName}@${BUILT_IN_AGENT_PACKAGES.codex.packageRange}`,
+      // Earlier releases can turn a provider rejection into a successful end_turn.
+      "--package=@agentclientprotocol/codex-acp@^2.16.0",
       "--",
       BUILT_IN_AGENT_PACKAGES.codex.preferredBinName,
     ],
@@ -320,7 +321,7 @@ test("built-in npx fallbacks name the adapter package and binary when the npm br
   );
   assert.deepEqual(npxFallbacks, {
     pi: ["npx", "--package=pi-acp@^0.0.36", "--", "pi-acp"],
-    codex: ["npx", "-y", "--package=@agentclientprotocol/codex-acp@^2.14.1", "--", "codex-acp"],
+    codex: ["npx", "-y", "--package=@agentclientprotocol/codex-acp@^2.16.0", "--", "codex-acp"],
     claude: [
       "npx",
       "-y",
@@ -337,7 +338,9 @@ test("built-in npx fallbacks name the adapter package and binary when the npm br
 test("resolveBuiltInAgentLaunch accepts the previous positional npx defaults", () => {
   const npmCliPath = path.join(os.tmpdir(), "acpx-test-positional-npm-cli.js");
   for (const [name, previousCommand] of [
+    ["codex", "npx -y @agentclientprotocol/codex-acp@^2.16.0"],
     ["codex", "npx -y @agentclientprotocol/codex-acp@^2.14.1"],
+    ["codex", "npx -y --package=@agentclientprotocol/codex-acp@^2.14.1 -- codex-acp"],
     ["claude", "npx -y @agentclientprotocol/claude-agent-acp@^0.100.0"],
   ] as const) {
     const launch = resolveBuiltInAgentLaunch(previousCommand, {
@@ -381,6 +384,36 @@ test("resolveBuiltInAgentLaunch accepts the legacy Claude npm exec default", () 
     npmCliPath,
   });
 });
+
+test(
+  "OpenCode inspection ignores empty PATH entries without changing other agents",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acpx-inspect-path-"));
+    const cwd = process.cwd();
+    const original = process.env.PATH;
+    t.after(() => {
+      process.chdir(cwd);
+      if (original === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = original;
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    for (const name of ["opencode", "goose"]) {
+      fs.writeFileSync(path.join(dir, name), "#!/bin/sh\n", { mode: 0o755 });
+    }
+    process.chdir(dir);
+    process.env.PATH = ":missing";
+    const registry = createAgentRegistry();
+    assert.equal(registry.inspect("opencode")?.launch.kind, "missing");
+    assert.equal(process.env.PATH, ":missing");
+    assert.equal(registry.inspect("goose")?.launch.kind, "installed");
+    process.env.PATH = ".";
+    assert.equal(registry.inspect("opencode")?.launch.kind, "installed");
+  },
+);
 
 test("public inspection reports installed and missing direct agents", () => {
   const registry = createAgentRegistry({
