@@ -8,6 +8,7 @@ import { AcpClient } from "../src/acp/client.js";
 import { connectAndLoadSession } from "../src/runtime/engine/reconnect.js";
 import { applyConfigOptionSelection } from "../src/session/config-options.js";
 import { createOwnedSessionControls } from "../src/session/execution/owned-controls.js";
+import { parseSessionRecord, serializeSessionRecordForDisk } from "../src/session/persistence.js";
 import type { SessionRecord } from "../src/types.js";
 import { makeSessionRecord } from "./runtime-test-helpers.js";
 
@@ -102,7 +103,9 @@ function fixture(t: TestContext, connection: Connection, configId = "mode") {
       if (checkpointFailure) {
         throw checkpointFailure;
       }
-      checkpointedStates.push(structuredClone(record.acpx));
+      const restored = parseSessionRecord(JSON.parse(JSON.stringify(serializeSessionRecordForDisk(record))));
+      assert.ok(restored, "checkpoint must reconstruct a valid session record");
+      checkpointedStates.push(restored.acpx);
     },
     retire: async () => {
       assert.fail("ordinary acknowledged/rejected control must not retire the client");
