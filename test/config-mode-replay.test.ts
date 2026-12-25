@@ -8,10 +8,7 @@ import { AcpClient } from "../src/acp/client.js";
 import { connectAndLoadSession } from "../src/runtime/engine/reconnect.js";
 import { applyConfigOptionSelection } from "../src/session/config-options.js";
 import { createOwnedSessionControls } from "../src/session/execution/owned-controls.js";
-import {
-  parseSessionRecord,
-  serializeSessionRecordForDisk,
-} from "../src/session/persistence.js";
+import { parseSessionRecord, serializeSessionRecordForDisk } from "../src/session/persistence.js";
 import type { SessionRecord } from "../src/types.js";
 import { makeSessionRecord } from "./runtime-test-helpers.js";
 
@@ -415,7 +412,12 @@ test("accepted config remains acknowledged in memory when checkpoint fails", asy
     (error) => error === failure,
   );
   assert.deepEqual(f.calls, [
-    { method: "session/set_config_option", sessionId: "previous-session", key: "mode", value: "plan" },
+    {
+      method: "session/set_config_option",
+      sessionId: "previous-session",
+      key: "mode",
+      value: "plan",
+    },
   ]);
   assert.deepEqual(f.record.acpx?.desired_config_options, { mode: "review" });
   assert.equal(f.checkpoints, 1);
