@@ -23,6 +23,14 @@ jobs:
           git fetch --no-tags https://github.com/openclaw/acpx.git main
           upstream=8abf89b66e757bc1f7a89cfbbaed7e31c57d0a1b
           git merge-base --is-ancestor "$upstream" FETCH_HEAD
+          if git merge-base --is-ancestor "$upstream" HEAD; then
+            git rev-parse HEAD > "$out/fork.txt"
+            git rev-parse "$upstream" > "$out/upstream.txt"
+            git rev-parse FETCH_HEAD > "$out/observed-upstream.txt"
+            echo already_assimilated > "$out/status.txt"
+            cat "$out/status.txt"
+            exit 0
+          fi
           git rev-parse HEAD > "$out/fork.txt"
           git rev-parse "$upstream" > "$out/upstream.txt"
           git config user.name "ACPX integration"
