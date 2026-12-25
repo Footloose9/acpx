@@ -50,6 +50,7 @@ function fixture(t: TestContext, connection: Connection, configId = "mode") {
   let failure: Error | undefined;
   let acceptsLegacyMode = false;
   let checkpoints = 0;
+  let checkpointFailure: Error | undefined;
   const initialState = {
     ...configResponse(configId, "auto"),
     configOptionsPresent: true,
@@ -96,6 +97,9 @@ function fixture(t: TestContext, connection: Connection, configId = "mode") {
     sessionId: () => record.acpSessionId,
     checkpoint: async () => {
       checkpoints++;
+      if (checkpointFailure) {
+        throw checkpointFailure;
+      }
     },
     retire: async () => {
       assert.fail("ordinary acknowledged/rejected control must not retire the client");
@@ -107,6 +111,9 @@ function fixture(t: TestContext, connection: Connection, configId = "mode") {
     controls,
     get checkpoints() {
       return checkpoints;
+    },
+    rejectCheckpoint(error: Error) {
+      checkpointFailure = error;
     },
     rejectConfig(error: Error) {
       failure = error;
@@ -385,4 +392,19 @@ test("a Fast acknowledgement does not change the pending Ultrafast key", () => {
   assert.equal(combined.desired_config_options?.["ultrafast-mode"], "on");
   assert.equal(pending.pending_codex_speed, "ultrafast-mode");
   assert.equal(pending.desired_config_options?.["ultrafast-mode"], "off");
+});
+
+test("accepted config remains acknowledged in memory when checkpoint fails", async (t) => {
+  const f = fixture(t, "load");
+  const failure = new Error("checkpoint unavailable");
+  f.rejectCheckpoint(failure);
+  await assert.rejects(
+    f.controls.setSessionConfigOption("mode", "plan"),
+    (error) => error === failure,
+  );
+  assert.deepEqual(f.calls, [
+    { method: "session/set_config_option", sessionId: "previous-session", key: "mode", value: "plan" },
+  ]);
+  assert.deepEqual(f.record.acpx?.desired_config_options, { mode: "review" });
+  assert.equal(f.checkpoints, 1);
 });
