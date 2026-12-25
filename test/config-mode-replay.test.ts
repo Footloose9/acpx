@@ -8,7 +8,10 @@ import { AcpClient } from "../src/acp/client.js";
 import { connectAndLoadSession } from "../src/runtime/engine/reconnect.js";
 import { applyConfigOptionSelection } from "../src/session/config-options.js";
 import { createOwnedSessionControls } from "../src/session/execution/owned-controls.js";
-import { parseSessionRecord, serializeSessionRecordForDisk } from "../src/session/persistence.js";
+import {
+  parseSessionRecord,
+  serializeSessionRecordForDisk,
+} from "../src/session/persistence.js";
 import type { SessionRecord } from "../src/types.js";
 import { makeSessionRecord } from "./runtime-test-helpers.js";
 
@@ -433,8 +436,8 @@ test("a subsequent checkpoint retains an earlier acknowledged preference", async
   assert.equal(f.checkpointedStates.length, 1);
   assert.deepEqual(f.checkpointedStates[0]?.desired_config_options, { mode: "review" });
   assert.equal(f.checkpointedStates[0]?.desired_mode_id, "legacy-plan");
-  assert.deepEqual(f.calls.map((call) => call.method), [
-    "session/set_config_option",
-    "session/set_mode",
-  ]);
+  assert.deepEqual(
+    f.calls.map((call) => call.method),
+    ["session/set_config_option", "session/set_mode"],
+  );
 });
