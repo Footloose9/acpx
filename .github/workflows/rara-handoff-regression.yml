@@ -1,0 +1,23 @@
+name: RaRa handoff regression
+on:
+  push:
+    branches: [feat/handoff-hardening-c012, main]
+    paths: [examples/flows/rara-handoff.flow.ts, examples/flows/rara-handoff.flow.test.cjs, .github/workflows/rara-handoff-regression.yml]
+  pull_request:
+    paths: [examples/flows/rara-handoff.flow.ts, examples/flows/rara-handoff.flow.test.cjs, .github/workflows/rara-handoff-regression.yml]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+      - run: node --test examples/flows/rara-handoff.flow.test.cjs
+      - run: pnpm exec oxfmt --check examples/flows/rara-handoff.flow.ts examples/flows/rara-handoff.flow.test.cjs
