@@ -112,7 +112,7 @@ function fixture(t: TestContext, connection: Connection, configId = "mode") {
     get checkpoints() {
       return checkpoints;
     },
-    rejectCheckpoint(error: Error) {
+    rejectCheckpoint(error: Error | undefined) {
       checkpointFailure = error;
     },
     rejectConfig(error: Error) {
@@ -407,4 +407,22 @@ test("accepted config remains acknowledged in memory when checkpoint fails", asy
   ]);
   assert.deepEqual(f.record.acpx?.desired_config_options, { mode: "review" });
   assert.equal(f.checkpoints, 1);
+});
+
+test("a subsequent checkpoint retains an earlier acknowledged preference", async (t) => {
+  const f = fixture(t, "load");
+  f.rejectCheckpoint(new Error("transient checkpoint failure"));
+  await assert.rejects(f.controls.setSessionConfigOption("mode", "plan"), {
+    message: "transient checkpoint failure",
+  });
+  f.rejectCheckpoint(undefined);
+  f.acceptLegacyMode();
+  await f.controls.setSessionMode("legacy-plan");
+  assert.deepEqual(f.record.acpx?.desired_config_options, { mode: "review" });
+  assert.equal(f.record.acpx?.desired_mode_id, "legacy-plan");
+  assert.equal(f.checkpoints, 2);
+  assert.deepEqual(f.calls.map((call) => call.method), [
+    "session/set_config_option",
+    "session/set_mode",
+  ]);
 });
