@@ -1,0 +1,45 @@
+name: Upstream assimilation
+on:
+  push:
+    branches: [integration/upstream-20261225]
+    paths: [.github/workflows/upstream-assimilation.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Trial pinned upstream merge
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/assimilation"
+          out="$RUNNER_TEMP/assimilation"
+          git fetch --no-tags https://github.com/openclaw/acpx.git main
+          upstream=8abf89b66e757bc1f7a89cfbbaed7e31c57d0a1b
+          git merge-base --is-ancestor "$upstream" FETCH_HEAD
+          git rev-parse HEAD > "$out/fork.txt"
+          git rev-parse "$upstream" > "$out/upstream.txt"
+          git config user.name "ACPX integration"
+          git config user.email "integration@example.invalid"
+          if git merge --no-commit --no-ff "$upstream" > "$out/merge.log" 2>&1; then
+            git write-tree > "$out/tree.txt"
+            git diff --cached --binary > "$out/merge.patch"
+            echo clean > "$out/status.txt"
+          else
+            git ls-files -u > "$out/unmerged.txt"
+            git diff --cc > "$out/conflicts.diff"
+            git diff --name-only --diff-filter=U > "$out/conflicts.txt"
+            echo conflict_or_error > "$out/status.txt"
+          fi
+          cat "$out/status.txt" "$out/merge.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upstream-assimilation
+          path: ${{ runner.temp }}/assimilation
