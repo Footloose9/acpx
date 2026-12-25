@@ -5,7 +5,7 @@ on:
     paths: [.github/workflows/upstream-assimilation.yml]
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   reconcile:
     runs-on: ubuntu-latest
@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          persist-credentials: false
+          persist-credentials: true
       - name: Trial pinned upstream merge
         shell: bash
         run: |
@@ -35,9 +35,18 @@ jobs:
             git ls-files -u > "$out/unmerged.txt"
             git diff --cc > "$out/conflicts.diff"
             git diff --name-only --diff-filter=U > "$out/conflicts.txt"
-            echo conflict_or_error > "$out/status.txt"
+            test "$(cat "$out/conflicts.txt")" = CHANGELOG.md
+            git checkout --theirs -- CHANGELOG.md
+            git show HEAD:CHANGELOG.md > "$out/fork-changelog.md"
+            python3 -c 'from pathlib import Path; p=Path("CHANGELOG.md"); s=p.read_text(); p.write_text(s.replace("## Unreleased", "## Fork integration notes\n\nPrior fork changelog preserved in the parent revision; session import uses destination arguments and environment, and export omits host session environment values.\n\n## Unreleased", 1))'
+            git add CHANGELOG.md
+            git write-tree > "$out/tree.txt"
+            echo resolved_changelog > "$out/status.txt"
           fi
           cat "$out/status.txt" "$out/merge.log"
+          test -z "$(git ls-files -u)"
+          git commit -m "Merge pinned upstream ACPX with fork changelog reconciliation"
+          git push origin HEAD:refs/heads/integration/upstream-20261225
       - uses: actions/upload-artifact@v4
         if: always()
         with:
