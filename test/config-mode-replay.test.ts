@@ -103,7 +103,9 @@ function fixture(t: TestContext, connection: Connection, configId = "mode") {
       if (checkpointFailure) {
         throw checkpointFailure;
       }
-      const restored = parseSessionRecord(JSON.parse(JSON.stringify(serializeSessionRecordForDisk(record))));
+      const restored = parseSessionRecord(
+        JSON.parse(JSON.stringify(serializeSessionRecordForDisk(record))),
+      );
       assert.ok(restored, "checkpoint must reconstruct a valid session record");
       checkpointedStates.push(restored.acpx);
     },
