@@ -27,7 +27,7 @@ const valid = {
   authority: "proposal",
   source_mutation_authorized: false,
 };
-test("copies valid proposals and preserves advisory authority", () => {
+void test("copies valid proposals and preserves advisory authority", () => {
   for (const input of [valid, Object.assign(Object.create(null), valid)]) {
     const proposal = validate(input);
     assert.deepEqual(proposal, valid);
@@ -40,7 +40,7 @@ test("copies valid proposals and preserves advisory authority", () => {
     );
   }
 });
-test("rejects malformed proposals without invoking hooks", () => {
+void test("rejects malformed proposals without invoking hooks", () => {
   for (const input of [
     null,
     undefined,
@@ -57,7 +57,7 @@ test("rejects malformed proposals without invoking hooks", () => {
   rejects(
     Object.defineProperty({ ...valid }, "repository", {
       get() {
-        assert.fail("getter executed");
+        return assert.fail("getter executed");
       },
     }),
   );

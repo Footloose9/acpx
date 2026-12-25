@@ -2,9 +2,15 @@ name: RaRa handoff regression
 on:
   push:
     branches: [feat/handoff-hardening-c012, main]
-    paths: [examples/flows/rara-handoff.flow.ts, examples/flows/rara-handoff.flow.test.cjs, .github/workflows/rara-handoff-regression.yml]
+    paths:
+      - examples/flows/rara-handoff.flow.ts
+      - examples/flows/rara-handoff.flow.test.cjs
+      - .github/workflows/rara-handoff-regression.yml
   pull_request:
-    paths: [examples/flows/rara-handoff.flow.ts, examples/flows/rara-handoff.flow.test.cjs, .github/workflows/rara-handoff-regression.yml]
+    paths:
+      - examples/flows/rara-handoff.flow.ts
+      - examples/flows/rara-handoff.flow.test.cjs
+      - .github/workflows/rara-handoff-regression.yml
 permissions:
   contents: read
 jobs:

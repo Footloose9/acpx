@@ -4,15 +4,52 @@
 
 Repo: https://github.com/openclaw/acpx
 
+## Fork integration notes
+
+Prior fork changelog preserved in the parent revision; session import uses destination arguments and environment, and export omits host session environment values.
+
 ## Unreleased
 
 ### Fixes
 
-- Embedded runtime: stop sending overlapping prompts to older Antigravity servers that can mix connection errors into replies. Thanks @sguram and @Apartman36.
-- Embedded runtime: preserve surrounding whitespace in message IDs so hosts can distinguish replies and thoughts with different IDs. Thanks @Shizoqua.
-- Sessions: let `set-mode` replace a retired mode immediately after a prompt fails, even while the queue owner is still running. Thanks @KrasimirKralev.
+- CLI: `sessions list` keeps `--filter-cwd` on saved records and exits with code 1 for `--cursor` if the agent process cannot be spawned. Verbose `sessions new` no longer reports a replacement when resuming the same record. Thanks @SebTardif.
+- CLI: reject misplaced session list filters before commands such as `show`, `close` or `prune` can target unintended records. Prune also rejects a parent `-s` and conflicting age filters.
+
+## 0.27.4 - 2026-12-23
+
+**Highlights:** `acpx codex -s <name> sessions close` now closes the named session and leaves the default session running. Codex reports provider failures, health checks respect timeouts, and OpenCode skips empty `PATH` entries that could run a program from the current directory.
+
+### Before you update
+
+If you installed or pinned the Codex adapter yourself, **update `@agentclientprotocol/codex-acp` to 2.16.0 or later**. The built-in npm fallback requests a compatible version automatically. Before upgrading offline, cache a 2.x release at or above 2.16.0 or install it locally.
+
+Scripts should handle exit code `1` for provider failures such as overload or an unknown model. These failures previously looked like success.
+
+Existing sessions need no migration. If you validate session files against a strict schema, allow the optional `acpx.pending_codex_speed` field. It keeps a saved speed choice until the adapter can apply it.
+
+### Fixes
+
+- CLI: honor `-s` before `sessions` so closing or replacing a named session leaves the default session running. A name on the subcommand still wins. Thanks @ksuvar.
+- Codex: the built-in npm fallback now reports provider failures such as overload and unavailable models as errors. Previous launch commands and saved speed choices keep working with the new Speed selector. Update separately installed adapters too. Thanks @odrobnik and @BassemZouari.
+- Embedded runtime: `doctor()` and `probeAvailability()` now honor a positive `timeoutMs` and stop agents that never finish initialization. Thanks @Shizoqua.
+- OpenCode: ignore empty POSIX `PATH` entries when locating the installed CLI or its npm launcher, including during built-in CLI inspection. Thanks @SebTardif.
+- Embedded runtime: preserve session history and the last request ID when the client rejects a steer before sending it. Thanks @SebTardif.
+- CLI: show token counts in `compare` when an agent reports usage in the final prompt response. Thanks @ksuvar.
+- Embedded runtime: failed turns now include the ACP error code, message and selected diagnostic text so hosts can explain a generic prompt failure. Thanks @taras.
+- CLI: name the path when a config file, permission policy or session archive points to a directory. Thanks @KrasimirKralev.
+- Embedded runtime: allow hosts that load modules by URL to start a turn without a local `package.json` lookup. Thanks @taras.
+
+## 0.27.3 - 2026-12-23
+
+**Highlights:** Imported sessions use this machine's agent settings, exports omit per-session environment values set by the embedding host, and older Antigravity servers receive one prompt at a time.
+
+### Fixes
+
 - Sessions: `sessions import` now always uses the destination's agent arguments and environment instead of values saved in the archive. Model, mode, and other session preferences still carry over.
 - Sessions: `sessions export` leaves out per-session environment values set by the embedding host.
+- Embedded runtime: stop sending overlapping prompts to older Antigravity servers that can mix connection errors into replies. Thanks @sguram and @Apartman36.
+- Sessions: let `set-mode` replace a retired mode immediately after a prompt fails, even while the queue owner is still running. Thanks @KrasimirKralev.
+- Embedded runtime: preserve surrounding whitespace in message IDs so hosts can distinguish replies and thoughts with different IDs. Thanks @Shizoqua.
 
 ## 0.27.2 - 2026-12-22
 
