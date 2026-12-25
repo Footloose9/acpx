@@ -3,7 +3,7 @@ on:
   push:
     branches: [main]
     paths-ignore:
-      - 'portfolio-ledger/**'
+      - "portfolio-ledger/**"
   issues:
     types: [opened, edited, labeled, reopened, closed]
   pull_request:
