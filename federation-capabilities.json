@@ -1,0 +1,66 @@
+{
+  "schema_version": "public-integrity.federation-capabilities.v1",
+  "repository": "Footloose9/acpx",
+  "default_branch": "main",
+  "role": "ACP client and agent-launch compatibility surface",
+  "side_effect_policy": "manual-opt-in",
+  "surfaces": [
+    {
+      "kind": "skills",
+      "path": "skills",
+      "visibility": "public"
+    },
+    {
+      "kind": "source",
+      "path": "src",
+      "visibility": "public"
+    },
+    {
+      "kind": "conformance",
+      "path": "conformance",
+      "visibility": "public"
+    },
+    {
+      "kind": "scripts",
+      "path": "scripts",
+      "visibility": "public"
+    },
+    {
+      "kind": "tests",
+      "path": "test",
+      "visibility": "public"
+    }
+  ],
+  "capabilities": [
+    {
+      "id": "acpx-check",
+      "kind": "native-ci",
+      "path": "package.json",
+      "command": "pnpm run check",
+      "runtime": "node22+pnpm11",
+      "side_effects": "local-output-only"
+    },
+    {
+      "id": "acpx-docs-check",
+      "kind": "native-ci",
+      "path": "package.json",
+      "command": "pnpm run check:docs",
+      "runtime": "node22+pnpm11",
+      "side_effects": "local-output-only"
+    },
+    {
+      "id": "acpx-conformance-run",
+      "kind": "conformance",
+      "path": "conformance/runner/run.ts",
+      "command": "pnpm run conformance:run",
+      "runtime": "node22+pnpm11",
+      "side_effects": "manual-opt-in"
+    }
+  ],
+  "dogfood": {
+    "mode": "contract-first",
+    "fixture_policy": "central-synthetic-fixtures",
+    "consumer_selection": "central-federation-manifest",
+    "promotion": "never-implicit"
+  }
+}
