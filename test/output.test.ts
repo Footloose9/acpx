@@ -583,7 +583,7 @@ test("text and quiet formatters prefer nonempty ACP details then provider messag
   }
 });
 
-test("saved selection replay failures render the acpx message instead of the agent's details", () => {
+test("text replay failures name the selection while quiet mode preserves adapter details", () => {
   for (const [detailCode, message] of [
     [
       "SESSION_CONFIG_OPTION_REPLAY_FAILED",
