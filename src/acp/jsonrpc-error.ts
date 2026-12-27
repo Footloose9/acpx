@@ -1,3 +1,4 @@
+import { isPreferenceReplayDetailCode } from "../errors.js";
 import type { OutputErrorAcpPayload, OutputErrorCode, OutputErrorOrigin } from "../types.js";
 
 export const OUTPUT_ERROR_JSONRPC_CODES: Record<OutputErrorCode, number> = {
@@ -77,7 +78,10 @@ function mergeAcpErrorData(acpData: unknown, fallbackData: Record<string, unknow
 function buildErrorObject(params: BuildJsonRpcErrorParams): JsonRpcErrorObject {
   const fallbackData = buildFallbackData(params);
   if (hasValidAcpError(params.acp)) {
-    const data = mergeAcpErrorData(params.acp.data, fallbackData);
+    const data =
+      isPreferenceReplayDetailCode(params.detailCode) && params.acp.data !== undefined
+        ? params.acp.data
+        : mergeAcpErrorData(params.acp.data, fallbackData);
     return {
       code: params.acp.code,
       message: params.acp.message,
