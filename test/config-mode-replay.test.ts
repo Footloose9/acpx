@@ -443,3 +443,31 @@ test("a subsequent checkpoint retains an earlier acknowledged preference", async
     ["session/set_config_option", "session/set_mode"],
   );
 });
+
+
+test("a checkpoint failure preserves config for the next session reconnect", async (t) => {
+  const f = fixture(t, "load");
+  const failure = new Error("checkpoint unavailable during transport loss");
+  f.rejectCheckpoint(failure);
+  await assert.rejects(
+    f.controls.setSessionConfigOption("mode", "plan"),
+    (error) => error === failure,
+  );
+  assert.deepEqual(f.record.acpx?.desired_config_options, { mode: "review" });
+
+  f.rejectCheckpoint(undefined);
+  f.calls.length = 0;
+  const result = await f.reconnect();
+
+  assert.equal(result.sessionId, "previous-session");
+  assert.equal(result.resumed, true);
+  assert.deepEqual(f.calls, [
+    {
+      method: "session/set_config_option",
+      sessionId: "previous-session",
+      key: "mode",
+      value: "review",
+    },
+  ]);
+  assert.deepEqual(f.record.acpx?.desired_config_options, { mode: "review" });
+});
