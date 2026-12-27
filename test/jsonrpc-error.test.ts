@@ -90,7 +90,7 @@ test("buildJsonRpcErrorResponse preserves scalar and array ACP payloads verbatim
   assert.equal(scalarResponse.error.data, "boom");
 });
 
-test("buildJsonRpcErrorResponse keeps the acpx codes of a replay failure and the adapter's data", () => {
+test("buildJsonRpcErrorResponse preserves adapter data and codes on replay failures", () => {
   for (const [adapterData, expected] of [
     ["retired", "retired"],
     [["retired"], ["retired"]],
