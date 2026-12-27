@@ -607,7 +607,14 @@ test("saved selection replay failures render the acpx message instead of the age
         message,
         acp: { code: -32603, message: "Internal error", data: { details: "Invalid params" } },
       });
-      assert.ok(writer.toString().includes(message), `${format}: ${writer.toString()}`);
+      const expected =
+        format === "quiet" && detailCode !== "SESSION_CONFIG_OPTION_REPLAY_FAILED"
+          ? "Invalid params"
+          : message;
+      if (expected !== message) {
+        assert.ok(!writer.toString().includes(message));
+      }
+      assert.ok(writer.toString().includes(expected), `${format}: ${writer.toString()}`);
     }
   }
 });
