@@ -169,7 +169,7 @@ function markOutputAlreadyEmitted(error: unknown, outputAlreadyEmitted: boolean)
   }
   (error as { outputAlreadyEmitted?: boolean }).outputAlreadyEmitted =
     outputAlreadyEmitted &&
-    !isPreferenceReplayDetailCode((error as { detailCode?: unknown }).detailCode);
+    (error as { detailCode?: unknown }).detailCode !== "SESSION_CONFIG_OPTION_REPLAY_FAILED";
 }
 
 async function runWithOptionalInterrupt<T>(options: {
