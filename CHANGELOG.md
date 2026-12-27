@@ -11,6 +11,7 @@ Prior fork changelog preserved in the parent revision; session import uses desti
 ## Unreleased
 
 ### Fixes
+
 - CLI: saved mode and model replay failures now identify the retired value and show the command that replaces it; JSON output preserves the ACPX replay code alongside adapter error data.
 
 - CLI: `sessions list` keeps `--filter-cwd` on saved records and exits with code 1 for `--cursor` if the agent process cannot be spawned. Verbose `sessions new` no longer reports a replacement when resuming the same record. Thanks @SebTardif.
