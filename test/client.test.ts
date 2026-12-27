@@ -1242,7 +1242,7 @@ for (const method of ["new", "load", "resume"] as const) {
       agentInfo: { name: "claude-agent-acp", version: "fixture" },
     };
     const cwd = path.resolve("/tmp/acpx-client-meta");
-    const pending = fixture.track(
+    const pending = fixture.track<unknown>(
       method === "new"
         ? fixture.client.createSession(cwd)
         : method === "load"
@@ -1252,7 +1252,7 @@ for (const method of ["new", "load", "resume"] as const) {
     const request = await fixture.message(0);
     assert("method" in request);
     assert.equal(request.method, `session/${method}`);
-    assert.deepEqual(request.params?._meta, {
+    assert.deepEqual((request.params as { _meta?: unknown })._meta, {
       claudeCode: { options: { settingSources: ["project", "local"] } },
     });
     await fixture.reply(request, method === "new" ? { sessionId: "session-meta" } : {});
@@ -1272,7 +1272,7 @@ test("AcpClient does not apply Claude setting isolation to an unrelated adapter 
   const request = await fixture.message(0);
   assert("method" in request);
   assert.equal(request.method, "session/new");
-  assert.equal(request.params?._meta, undefined);
+  assert.equal((request.params as { _meta?: unknown })._meta, undefined);
   await fixture.reply(request, { sessionId: "session-meta" });
   await pending;
 });
