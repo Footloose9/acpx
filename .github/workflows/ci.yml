@@ -197,3 +197,34 @@ jobs:
 
       - name: Check docs
         run: pnpm run check:docs
+
+  ci-gate:
+    name: CI gate
+    if: always()
+    needs: [scope, format, checks, check-docs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      SCOPE_RESULT: ${{ needs.scope.result }}
+      FORMAT_RESULT: ${{ needs.format.result }}
+      CHECKS_RESULT: ${{ needs.checks.result }}
+      DOCS_RESULT: ${{ needs.check-docs.result }}
+      DOCS_ONLY: ${{ needs.scope.outputs.docs_only }}
+      DOCS_CHANGED: ${{ needs.scope.outputs.docs_changed }}
+    steps:
+      - name: Require all applicable CI jobs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$SCOPE_RESULT" = success
+          if [ "$DOCS_ONLY" = "true" ]; then
+            test "$DOCS_RESULT" = success
+          else
+            test "$FORMAT_RESULT" = success
+            test "$CHECKS_RESULT" = success
+            if [ "$DOCS_CHANGED" = "true" ]; then
+              test "$DOCS_RESULT" = success
+            fi
+          fi
