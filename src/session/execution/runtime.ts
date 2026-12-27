@@ -15,7 +15,7 @@ import {
   withInterrupt,
   withTimeout,
 } from "../../async-control.js";
-import { AcpxOperationalError, isPreferenceReplayDetailCode } from "../../errors.js";
+import { AcpxOperationalError } from "../../errors.js";
 export { InterruptedError, TimeoutError } from "../../async-control.js";
 import { formatPerfMetric, measurePerf, startPerfTimer } from "../../perf-metrics.js";
 import { textPrompt } from "../../prompt-content.js";
