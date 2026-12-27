@@ -444,7 +444,6 @@ test("a subsequent checkpoint retains an earlier acknowledged preference", async
   );
 });
 
-
 test("a checkpoint failure preserves config for the next session reconnect", async (t) => {
   const f = fixture(t, "load");
   const failure = new Error("checkpoint unavailable during transport loss");
