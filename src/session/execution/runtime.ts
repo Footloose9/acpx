@@ -179,6 +179,19 @@ function markOutputAlreadyEmitted(
     );
 }
 
+function markExecutionErrorOutput(
+  error: unknown,
+  matchedAcpError: OutputErrorAcpPayload | undefined,
+  policy: OutputErrorEmissionPolicy | undefined,
+  renderReplayHints: boolean,
+): void {
+  markOutputAlreadyEmitted(
+    error,
+    matchedAcpError !== undefined && rendersAcpErrors(policy),
+    renderReplayHints,
+  );
+}
+
 async function runWithOptionalInterrupt<T>(options: {
   handleProcessInterrupts?: boolean;
   run: () => Promise<T>;
@@ -801,7 +814,6 @@ async function runFinalizedSessionPrompt(options: {
 async function runOwnedSessionPrompt(options: RunSessionPromptOptions): Promise<SessionSendResult> {
   const stopTotalTimer = startPerfTimer("runtime.prompt.total");
   const output = options.outputFormatter;
-  const shouldMarkAcpErrorsEmitted = rendersAcpErrors(options.errorEmissionPolicy);
   const renderReplayHints = options.errorEmissionPolicy?.renderReplayHints === true;
   const record = await measurePerf("session.resolve_prompt_record", async () => {
     return await resolveSessionRecord(options.sessionRecordId);
@@ -1102,9 +1114,10 @@ async function runOwnedSessionPrompt(options: RunSessionPromptOptions): Promise<
     applyConversation(record, conversation);
     const propagated = error instanceof Error ? error : new Error(formatErrorMessage(error));
     attachAcpErrorPayload(propagated, normalizedError.acp);
-    markOutputAlreadyEmitted(
+    markExecutionErrorOutput(
       propagated,
-      matchedAcpError !== undefined && shouldMarkAcpErrorsEmitted,
+      matchedAcpError,
+      options.errorEmissionPolicy,
       renderReplayHints,
     );
     (propagated as { normalizedOutputError?: unknown }).normalizedOutputError = normalizedError;
@@ -1217,9 +1230,10 @@ async function runOwnedSessionPrompt(options: RunSessionPromptOptions): Promise<
       const failure = directExecutionError(error, options.ownedSignal);
       const matchedAcpError = acpErrors.match(failure);
       attachAcpErrorPayload(failure, matchedAcpError);
-      markOutputAlreadyEmitted(
+      markExecutionErrorOutput(
         failure,
-        matchedAcpError !== undefined && shouldMarkAcpErrorsEmitted,
+        matchedAcpError,
+        options.errorEmissionPolicy,
         renderReplayHints,
       );
       throw failure;
@@ -1495,9 +1509,10 @@ export async function runOnce(
     const failure = directExecutionError(error, authority.signal);
     const matchedAcpError = acpErrors.match(failure);
     attachAcpErrorPayload(failure, matchedAcpError);
-    markOutputAlreadyEmitted(
+    markExecutionErrorOutput(
       failure,
-      matchedAcpError !== undefined && shouldMarkAcpErrorsEmitted,
+      matchedAcpError,
+      options.errorEmissionPolicy,
       renderReplayHints,
     );
     throw failure;
