@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildJsonRpcErrorResponse } from "../src/acp/jsonrpc-error.js";
 
-test("buildJsonRpcErrorResponse preserves ACP payload and ACPX metadata when available", () => {
+test("buildJsonRpcErrorResponse preserves ACP payload verbatim on replay failures", () => {
   const response = buildJsonRpcErrorResponse({
     outputCode: "RUNTIME",
     detailCode: "SESSION_MODE_REPLAY_FAILED",
@@ -25,17 +25,11 @@ test("buildJsonRpcErrorResponse preserves ACP payload and ACPX metadata when ava
   assert.equal(response.error.code, -32099);
   assert.equal(response.error.message, "adapter failure");
   assert.deepEqual(response.error.data, {
-    acpxCode: "RUNTIME",
-    detailCode: "SESSION_MODE_REPLAY_FAILED",
-    origin: "acp",
-    retryable: true,
-    timestamp: "2026-02-28T00:00:00.000Z",
-    sessionId: "session-1",
     reason: "boom",
   });
 });
 
-test("buildJsonRpcErrorResponse preserves adapter keys when ACP payload overlaps metadata names", () => {
+test("buildJsonRpcErrorResponse preserves adapter keys verbatim on replay failures", () => {
   const response = buildJsonRpcErrorResponse({
     outputCode: "RUNTIME",
     detailCode: "SESSION_MODE_REPLAY_FAILED",
@@ -55,12 +49,8 @@ test("buildJsonRpcErrorResponse preserves adapter keys when ACP payload overlaps
   });
 
   assert.deepEqual(response.error.data, {
-    acpxCode: "RUNTIME",
-    detailCode: "SESSION_MODE_REPLAY_FAILED",
-    origin: "acp",
-    retryable: false,
-    timestamp: "2026-02-28T00:00:00.000Z",
     sessionId: "adapter-session",
+    retryable: false,
   });
 });
 
@@ -90,11 +80,14 @@ test("buildJsonRpcErrorResponse preserves scalar and array ACP payloads verbatim
   assert.equal(scalarResponse.error.data, "boom");
 });
 
-test("buildJsonRpcErrorResponse keeps the acpx codes of a replay failure and the adapter's data", () => {
+test("buildJsonRpcErrorResponse preserves adapter data and codes on replay failures", () => {
   for (const [adapterData, expected] of [
-    ["retired", { details: "retired" }],
-    [["retired"], { details: ["retired"] }],
-    [{ detailCode: "ADAPTER", acpxCode: "ADAPTER", model: "old" }, { model: "old" }],
+    ["retired", "retired"],
+    [["retired"], ["retired"]],
+    [
+      { detailCode: "ADAPTER", acpxCode: "ADAPTER", model: "old" },
+      { detailCode: "ADAPTER", acpxCode: "ADAPTER", model: "old" },
+    ],
   ] as const) {
     for (const detailCode of [
       "SESSION_MODE_REPLAY_FAILED",
@@ -110,7 +103,7 @@ test("buildJsonRpcErrorResponse keeps the acpx codes of a replay failure and the
       assert.deepEqual(response.error, {
         code: -32602,
         message: "Invalid params",
-        data: { ...expected, acpxCode: "RUNTIME", detailCode },
+        data: expected,
       });
     }
   }

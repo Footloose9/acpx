@@ -163,13 +163,33 @@ class QueueTaskOutputFormatter implements OutputFormatter {
   flush(): void {}
 }
 
-function markOutputAlreadyEmitted(error: unknown, outputAlreadyEmitted: boolean): void {
+function markOutputAlreadyEmitted(
+  error: unknown,
+  outputAlreadyEmitted: boolean,
+  renderReplayHints = false,
+): void {
   if (!error || typeof error !== "object") {
     return;
   }
   (error as { outputAlreadyEmitted?: boolean }).outputAlreadyEmitted =
     outputAlreadyEmitted &&
-    !isPreferenceReplayDetailCode((error as { detailCode?: unknown }).detailCode);
+    !(
+      renderReplayHints &&
+      isPreferenceReplayDetailCode((error as { detailCode?: unknown }).detailCode)
+    );
+}
+
+function markExecutionErrorOutput(
+  error: unknown,
+  matchedAcpError: OutputErrorAcpPayload | undefined,
+  policy: OutputErrorEmissionPolicy | undefined,
+  renderReplayHints: boolean,
+): void {
+  markOutputAlreadyEmitted(
+    error,
+    matchedAcpError !== undefined && rendersAcpErrors(policy),
+    renderReplayHints,
+  );
 }
 
 async function runWithOptionalInterrupt<T>(options: {
@@ -794,7 +814,7 @@ async function runFinalizedSessionPrompt(options: {
 async function runOwnedSessionPrompt(options: RunSessionPromptOptions): Promise<SessionSendResult> {
   const stopTotalTimer = startPerfTimer("runtime.prompt.total");
   const output = options.outputFormatter;
-  const shouldMarkAcpErrorsEmitted = rendersAcpErrors(options.errorEmissionPolicy);
+  const renderReplayHints = options.errorEmissionPolicy?.renderReplayHints === true;
   const record = await measurePerf("session.resolve_prompt_record", async () => {
     return await resolveSessionRecord(options.sessionRecordId);
   });
@@ -1094,9 +1114,11 @@ async function runOwnedSessionPrompt(options: RunSessionPromptOptions): Promise<
     applyConversation(record, conversation);
     const propagated = error instanceof Error ? error : new Error(formatErrorMessage(error));
     attachAcpErrorPayload(propagated, normalizedError.acp);
-    markOutputAlreadyEmitted(
+    markExecutionErrorOutput(
       propagated,
-      matchedAcpError !== undefined && shouldMarkAcpErrorsEmitted,
+      matchedAcpError,
+      options.errorEmissionPolicy,
+      renderReplayHints,
     );
     (propagated as { normalizedOutputError?: unknown }).normalizedOutputError = normalizedError;
     throw propagated;
@@ -1208,9 +1230,11 @@ async function runOwnedSessionPrompt(options: RunSessionPromptOptions): Promise<
       const failure = directExecutionError(error, options.ownedSignal);
       const matchedAcpError = acpErrors.match(failure);
       attachAcpErrorPayload(failure, matchedAcpError);
-      markOutputAlreadyEmitted(
+      markExecutionErrorOutput(
         failure,
-        matchedAcpError !== undefined && shouldMarkAcpErrorsEmitted,
+        matchedAcpError,
+        options.errorEmissionPolicy,
+        renderReplayHints,
       );
       throw failure;
     }
@@ -1296,7 +1320,7 @@ export async function runOnce(
 ): Promise<RunPromptResult & Pick<PromptResponse, "usage">> {
   const authority = { signal: control?.signal };
   const output = options.outputFormatter;
-  const shouldMarkAcpErrorsEmitted = rendersAcpErrors(options.errorEmissionPolicy);
+  const renderReplayHints = options.errorEmissionPolicy?.renderReplayHints === true;
   let promptTurnActive = false;
   let promptTurnHadSideEffects = false;
   let controlState: NonNullable<SessionRecord["acpx"]> = {};
@@ -1484,7 +1508,12 @@ export async function runOnce(
     const failure = directExecutionError(error, authority.signal);
     const matchedAcpError = acpErrors.match(failure);
     attachAcpErrorPayload(failure, matchedAcpError);
-    markOutputAlreadyEmitted(failure, matchedAcpError !== undefined && shouldMarkAcpErrorsEmitted);
+    markExecutionErrorOutput(
+      failure,
+      matchedAcpError,
+      options.errorEmissionPolicy,
+      renderReplayHints,
+    );
     throw failure;
   } finally {
     try {

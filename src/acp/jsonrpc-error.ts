@@ -75,30 +75,13 @@ function mergeAcpErrorData(acpData: unknown, fallbackData: Record<string, unknow
   return acpData;
 }
 
-// Consumers find a replay failure by its acpx codes, so adapter data must not hide them.
-function mergeReplayErrorData(
-  acpData: unknown,
-  fallbackData: Record<string, unknown>,
-): Record<string, unknown> {
-  const adapterData =
-    acpData && typeof acpData === "object" && !Array.isArray(acpData)
-      ? acpData
-      : { details: acpData };
-  return {
-    ...fallbackData,
-    ...adapterData,
-    acpxCode: fallbackData.acpxCode,
-    detailCode: fallbackData.detailCode,
-  };
-}
-
 function buildErrorObject(params: BuildJsonRpcErrorParams): JsonRpcErrorObject {
   const fallbackData = buildFallbackData(params);
   if (hasValidAcpError(params.acp)) {
-    const mergeData = isPreferenceReplayDetailCode(params.detailCode)
-      ? mergeReplayErrorData
-      : mergeAcpErrorData;
-    const data = mergeData(params.acp.data, fallbackData);
+    const data =
+      isPreferenceReplayDetailCode(params.detailCode) && params.acp.data !== undefined
+        ? params.acp.data
+        : mergeAcpErrorData(params.acp.data, fallbackData);
     return {
       code: params.acp.code,
       message: params.acp.message,

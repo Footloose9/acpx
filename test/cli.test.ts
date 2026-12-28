@@ -1711,8 +1711,7 @@ test("saved mode replay failure during a config change preserves the original se
     );
     assert.equal(result.code, 1, result.stderr);
     const error = parseSingleAcpErrorLine(result.stdout);
-    assert.equal(error.data?.acpxCode, "RUNTIME");
-    assert.equal(error.data?.detailCode, "SESSION_MODE_REPLAY_FAILED");
+    assert.deepEqual(error.data, { details: "setSessionMode failed" });
 
     const storedRecordPath = path.join(
       homeDir,
@@ -2011,13 +2010,16 @@ for (const { reason, selection, save, retire, adapterData, replace, detailCode }
         runCli(["--cwd", cwd, "--timeout", "5", "--ttl", "0.01", ...args], homeDir, {
           timeoutMs: 15_000,
         });
-      for (const args of [["sessions", "new"], save]) {
+      for (const args of [
+        ["sessions", "new", "--name", "proof"],
+        ["-s", "proof", ...save],
+      ]) {
         const result = await invoke(["fixture", ...args]);
         assert.equal(result.code, 0, result.stderr);
       }
       try {
         await fs.writeFile(path.join(markers, retire), JSON.stringify(adapterData) ?? "");
-        const text = await invoke(["fixture", "prompt", "hi"]);
+        const text = await invoke(["fixture", "-s", "proof", "prompt", "hi"]);
         assert.equal(text.code, 1, text.stdout + text.stderr);
         const output = text.stdout + text.stderr;
         assert.ok(output.includes(`Failed to replay saved session ${selection}`), output);
@@ -2027,7 +2029,7 @@ for (const { reason, selection, save, retire, adapterData, replace, detailCode }
           output,
         );
 
-        const json = await invoke(["--format", "json", "fixture", "prompt", "hi"]);
+        const json = await invoke(["--format", "json", "fixture", "-s", "proof", "prompt", "hi"]);
         assert.equal(json.code, 1, json.stdout + json.stderr);
         const errors = json.stdout
           .trim()
@@ -2037,21 +2039,23 @@ for (const { reason, selection, save, retire, adapterData, replace, detailCode }
               JSON.parse(line) as { id?: unknown; error?: { data?: Record<string, unknown> } },
           )
           .filter((line) => line.error);
-        const replayError = errors.pop();
-        assert.equal(replayError?.id, null, json.stdout);
-        assert.equal(replayError?.error?.data?.detailCode, detailCode, json.stdout);
-        assert.equal(replayError?.error?.data?.acpxCode, "RUNTIME", json.stdout);
-        assert.deepEqual(
-          errors.map((line) => line.error?.data),
-          adapterData === undefined ? [] : [adapterData],
-        );
+        assert.equal(errors.length, 1, json.stdout);
+        const [failure] = errors;
+        if (adapterData === undefined) {
+          assert.equal(failure?.id, null, json.stdout);
+          assert.equal(failure?.error?.data?.detailCode, detailCode, json.stdout);
+          assert.equal(failure?.error?.data?.acpxCode, "RUNTIME", json.stdout);
+        } else {
+          assert.notEqual(failure?.id, null, json.stdout);
+          assert.deepEqual(failure?.error?.data, adapterData);
+        }
 
-        const replaced = await invoke(["fixture", ...replace]);
+        const replaced = await invoke(["fixture", "-s", "proof", ...replace]);
         assert.equal(replaced.code, 0, replaced.stdout + replaced.stderr);
-        const after = await invoke(["fixture", "prompt", "hi"]);
+        const after = await invoke(["fixture", "-s", "proof", "prompt", "hi"]);
         assert.equal(after.code, 0, after.stdout + after.stderr);
       } finally {
-        const closed = await invoke(["fixture", "sessions", "close"]);
+        const closed = await invoke(["fixture", "sessions", "close", "proof"]);
         assert.equal(closed.code, 0, closed.stderr);
       }
     });
@@ -2079,23 +2083,27 @@ test("a saved config selection the agent rejects on replay names the selection a
       acpx: { desired_config_options: { reasoning_effort: "xhigh" } },
     });
 
-    const text = await runCli(["--cwd", cwd, "codex", "prompt", "hi"], homeDir);
+    const text = await runCli(["--cwd", cwd, "--ttl", "0.01", "codex", "prompt", "hi"], homeDir);
     assert.equal(text.code, 1, text.stdout + text.stderr);
     const output = text.stdout + text.stderr;
     assert.match(output, /saved session config option reasoning_effort = "xhigh"/);
     assert.match(output, /replace it with `acpx <agent> \[-s <name>\] set <key> <value>`/);
 
-    const json = await runCli(["--cwd", cwd, "--format", "json", "codex", "prompt", "hi"], homeDir);
+    const json = await runCli(
+      ["--cwd", cwd, "--ttl", "0.01", "--format", "json", "codex", "prompt", "hi"],
+      homeDir,
+    );
     assert.equal(json.code, 1, json.stdout + json.stderr);
-    const replayError = json.stdout
+    const replayErrors = json.stdout
       .trim()
       .split("\n")
       .map(
-        (line) => JSON.parse(line) as { id?: unknown; error?: { data?: { detailCode?: string } } },
+        (line) => JSON.parse(line) as { id?: unknown; error?: { data?: Record<string, unknown> } },
       )
-      .filter((line) => line.error?.data?.detailCode === "SESSION_CONFIG_OPTION_REPLAY_FAILED");
-    assert.equal(replayError.length, 1, json.stdout);
-    assert.equal(replayError[0]?.id, null);
+      .filter((line) => line.error);
+    assert.equal(replayErrors.length, 1, json.stdout);
+    assert.notEqual(replayErrors[0]?.id, null, json.stdout);
+    assert.deepEqual(replayErrors[0]?.error?.data, { details: "Invalid params" });
   });
 });
 
