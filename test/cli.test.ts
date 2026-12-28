@@ -1711,7 +1711,7 @@ test("saved mode replay failure during a config change preserves the original se
     );
     assert.equal(result.code, 1, result.stderr);
     const error = parseSingleAcpErrorLine(result.stdout);
-    assert.deepEqual(error.data, { details: "Invalid params" });
+    assert.deepEqual(error.data, { details: "setSessionMode failed" });
 
     const storedRecordPath = path.join(
       homeDir,
