@@ -396,6 +396,7 @@ export async function handleExec(
     outputFormatter,
     errorEmissionPolicy: {
       queueErrorAlreadyEmitted: outputPolicy.queueErrorAlreadyEmitted,
+      renderReplayHints: outputPolicy.format === "text",
     },
     suppressSdkConsoleErrors: outputPolicy.suppressSdkConsoleErrors,
     promptRetries: globalFlags.promptRetries,
