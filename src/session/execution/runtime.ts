@@ -173,8 +173,10 @@ function markOutputAlreadyEmitted(
   }
   (error as { outputAlreadyEmitted?: boolean }).outputAlreadyEmitted =
     outputAlreadyEmitted &&
-    !(renderReplayHints &&
-      isPreferenceReplayDetailCode((error as { detailCode?: unknown }).detailCode));
+    !(
+      renderReplayHints &&
+      isPreferenceReplayDetailCode((error as { detailCode?: unknown }).detailCode)
+    );
 }
 
 async function runWithOptionalInterrupt<T>(options: {
