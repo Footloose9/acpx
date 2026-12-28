@@ -1320,7 +1320,6 @@ export async function runOnce(
 ): Promise<RunPromptResult & Pick<PromptResponse, "usage">> {
   const authority = { signal: control?.signal };
   const output = options.outputFormatter;
-  const shouldMarkAcpErrorsEmitted = rendersAcpErrors(options.errorEmissionPolicy);
   const renderReplayHints = options.errorEmissionPolicy?.renderReplayHints === true;
   let promptTurnActive = false;
   let promptTurnHadSideEffects = false;
