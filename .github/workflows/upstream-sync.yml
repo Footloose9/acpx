@@ -7,14 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       observe_only:
-        description: "Observe upstream state without fast-forwarding main"
+        description: "Observe upstream state without creating a sync branch or PR"
         required: false
         default: false
         type: boolean
 
 permissions:
   contents: write
-  issues: write
+  pull-requests: write
 
 env:
   UPSTREAM_REPOSITORY: openclaw/acpx
@@ -48,6 +48,7 @@ jobs:
           fork_sha=$(git rev-parse "origin/$FORK_BRANCH")
           upstream_sha=$(git rev-parse "upstream/$UPSTREAM_BRANCH")
           status="up_to_date"
+          sync_branch=""
 
           if [[ "$fork_sha" == "$upstream_sha" ]]; then
             status="up_to_date"
@@ -68,29 +69,38 @@ jobs:
           jq -n             --arg schema "public-integrity.upstream-sync.v1"             --arg fork "$GITHUB_REPOSITORY"             --arg upstream "$UPSTREAM_REPOSITORY"             --arg fork_branch "$FORK_BRANCH"             --arg upstream_branch "$UPSTREAM_BRANCH"             --arg fork_sha "$fork_sha"             --arg upstream_sha "$upstream_sha"             --arg status "$status"             --arg observe_only "$OBSERVE_ONLY"             --arg run_id "$GITHUB_RUN_ID"             '{schema:$schema,fork:$fork,upstream:$upstream,fork_branch:$fork_branch,upstream_branch:$upstream_branch,fork_sha:$fork_sha,upstream_sha:$upstream_sha,status:$status,observe_only:($observe_only=="true"),run_id:($run_id|tonumber)}'             > "$out/observation.json"
 
           if [[ "$status" == "diverged" || "$status" == "fast_forward_required" ]]; then
-            title="Upstream synchronization required: $UPSTREAM_REPOSITORY"
             cat > "$out/notification.md" <<EOF
-          The fork's $FORK_BRANCH branch cannot be fast-forwarded automatically from $UPSTREAM_REPOSITORY/$UPSTREAM_BRANCH.
+          Upstream synchronization requires review.
 
-          - Fork: $GITHUB_REPOSITORY
-          - Fork head: $fork_sha
-          - Upstream head: $upstream_sha
-          - Status: $status
-          - Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          Fork: $GITHUB_REPOSITORY
+          Fork branch: $FORK_BRANCH
+          Fork head: $fork_sha
+          Upstream: $UPSTREAM_REPOSITORY/$UPSTREAM_BRANCH
+          Upstream head: $upstream_sha
+          Status: $status
+          Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
 
-          No fork history was overwritten. Review and assimilate upstream changes explicitly.
+          No fork history was overwritten. Review the generated synchronization branch and pull request before merging.
           EOF
-            existing=$(gh issue list --state open --limit 50 --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n 1 || true)
-            if [[ -n "$existing" ]]; then
-              if ! gh issue comment "$existing" --body-file "$out/notification.md"; then
-                echo "Issue comment unavailable; notification retained in the receipt artifact." >&2
+
+            if [[ "$OBSERVE_ONLY" != "true" ]]; then
+              sync_branch="upstream-sync/$upstream_sha"
+              if ! git ls-remote --exit-code origin "refs/heads/$sync_branch" >/dev/null 2>&1; then
+                if ! git push origin "$upstream_sha:refs/heads/$sync_branch"; then
+                  echo "Unable to publish the synchronization branch; receipt artifact retained." >&2
+                fi
               fi
-            else
-              if ! gh issue create --title "$title" --body-file "$out/notification.md"; then
-                echo "Issue creation unavailable; notification retained in the receipt artifact." >&2
+              existing=$(gh pr list --state open --base "$FORK_BRANCH" --head "$sync_branch" --json number --jq '.[0].number' | head -n 1 || true)
+              if [[ -z "$existing" ]]; then
+                if ! gh pr create --title "Review upstream synchronization: $UPSTREAM_REPOSITORY" --body-file "$out/notification.md" --base "$FORK_BRANCH" --head "$sync_branch"; then
+                  echo "Unable to create the synchronization PR; receipt artifact retained." >&2
+                fi
               fi
             fi
           fi
+
+          jq --arg sync_branch "$sync_branch" '. + {sync_branch:$sync_branch}' "$out/observation.json" > "$out/observation.tmp"
+          mv "$out/observation.tmp" "$out/observation.json"
 
           {
             echo "## Upstream synchronization"
@@ -100,6 +110,9 @@ jobs:
             echo "- Status: $status"
             echo "- Fork head: $fork_sha"
             echo "- Upstream head: $upstream_sha"
+            if [[ -n "$sync_branch" ]]; then
+              echo "- Review branch: $sync_branch"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload synchronization receipt
