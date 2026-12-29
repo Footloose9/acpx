@@ -1232,6 +1232,52 @@ for (const scenario of [
   });
 }
 
+
+for (const method of ["new", "load", "resume"] as const) {
+  test(`AcpClient applies Claude setting isolation from opaque adapter identity on session/${method}`, async (t) => {
+    pinClaudeUserSettingsOptOut(t);
+    const fixture = createClientFixture(t, {
+      client: { agentCommand: "node opaque-agent.mjs" },
+    });
+    asInternals(fixture.client).initResult = {
+      agentInfo: { name: "claude-agent-acp", version: "fixture" },
+    };
+    const cwd = path.resolve("/tmp/acpx-client-meta");
+    const pending = fixture.track<unknown>(
+      method === "new"
+        ? fixture.client.createSession(cwd)
+        : method === "load"
+          ? fixture.client.loadSession("session-meta", cwd)
+          : fixture.client.resumeSession("session-meta", cwd),
+    );
+    const request = await fixture.message(0);
+    assert("method" in request);
+    assert.equal(request.method, `session/${method}`);
+    assert.deepEqual((request.params as { _meta?: unknown })._meta, {
+      claudeCode: { options: { settingSources: ["project", "local"] } },
+    });
+    await fixture.reply(request, method === "new" ? { sessionId: "session-meta" } : {});
+    await pending;
+  });
+}
+
+test("AcpClient does not apply Claude setting isolation to an unrelated adapter identity", async (t) => {
+  const fixture = createClientFixture(t, {
+    client: { agentCommand: "node opaque-agent.mjs" },
+  });
+  asInternals(fixture.client).initResult = {
+    agentInfo: { name: "other-agent", version: "fixture" },
+  };
+  const cwd = path.resolve("/tmp/acpx-client-meta");
+  const pending = fixture.track(fixture.client.createSession(cwd));
+  const request = await fixture.message(0);
+  assert("method" in request);
+  assert.equal(request.method, "session/new");
+  assert.equal((request.params as { _meta?: unknown })._meta, undefined);
+  await fixture.reply(request, { sessionId: "session-meta" });
+  await pending;
+});
+
 test("AcpClient negotiates MCP transports again on each connection", async (t) => {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "acpx-mcp-"));
   t.after(() => fs.rm(cwd, { recursive: true, force: true }));
