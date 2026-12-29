@@ -1270,10 +1270,9 @@ export class AcpClient {
       this.options.agentCommand,
       this.options.agentArgv,
     );
-    const meta = buildClaudeCodeOptionsMeta(
-      this.options.sessionOptions,
-      isClaudeAcpCommand(command, args),
-    );
+    const claudeAcp =
+      isClaudeAcpCommand(command, args) || this.initResult?.agentInfo?.name === "claude-agent-acp";
+    const meta = buildClaudeCodeOptionsMeta(this.options.sessionOptions, claudeAcp);
     return advertisesAntigravitySystemPromptAppend(this.initResult?.agentCapabilities?._meta)
       ? withAntigravitySystemPrompt(meta, this.options.sessionOptions?.systemPrompt)
       : meta;
