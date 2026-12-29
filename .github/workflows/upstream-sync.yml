@@ -1,0 +1,106 @@
+name: Upstream synchronization
+run-name: Upstream sync ${{ github.event_name }} ${{ github.run_id }}
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      observe_only:
+        description: "Observe upstream state without fast-forwarding main"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  UPSTREAM_REPOSITORY: openclaw/acpx
+  UPSTREAM_BRANCH: main
+  FORK_BRANCH: main
+
+jobs:
+  synchronize:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Compare and synchronize upstream
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OBSERVE_ONLY: ${{ inputs.observe_only || 'false' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/upstream-sync"
+          mkdir -p "$out"
+
+          git remote add upstream "https://github.com/$UPSTREAM_REPOSITORY.git"
+          git fetch --no-tags origin "$FORK_BRANCH"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+
+          fork_sha=$(git rev-parse "origin/$FORK_BRANCH")
+          upstream_sha=$(git rev-parse "upstream/$UPSTREAM_BRANCH")
+          status="up_to_date"
+
+          if [[ "$fork_sha" == "$upstream_sha" ]]; then
+            status="up_to_date"
+          elif git merge-base --is-ancestor "$fork_sha" "$upstream_sha"; then
+            if [[ "$OBSERVE_ONLY" == "true" ]]; then
+              status="fast_forward_available"
+            elif git push origin "$upstream_sha:refs/heads/$FORK_BRANCH"; then
+              status="fast_forwarded"
+            else
+              status="fast_forward_required"
+            fi
+          elif git merge-base --is-ancestor "$upstream_sha" "$fork_sha"; then
+            status="fork_ahead"
+          else
+            status="diverged"
+          fi
+
+          jq -n             --arg schema "public-integrity.upstream-sync.v1"             --arg fork "$GITHUB_REPOSITORY"             --arg upstream "$UPSTREAM_REPOSITORY"             --arg fork_branch "$FORK_BRANCH"             --arg upstream_branch "$UPSTREAM_BRANCH"             --arg fork_sha "$fork_sha"             --arg upstream_sha "$upstream_sha"             --arg status "$status"             --arg observe_only "$OBSERVE_ONLY"             --arg run_id "$GITHUB_RUN_ID"             '{schema:$schema,fork:$fork,upstream:$upstream,fork_branch:$fork_branch,upstream_branch:$upstream_branch,fork_sha:$fork_sha,upstream_sha:$upstream_sha,status:$status,observe_only:($observe_only=="true"),run_id:($run_id|tonumber)}'             > "$out/observation.json"
+
+          if [[ "$status" == "diverged" || "$status" == "fast_forward_required" ]]; then
+            title="Upstream synchronization required: $UPSTREAM_REPOSITORY"
+            cat > "$out/notification.md" <<EOF
+          The fork's `$FORK_BRANCH` branch cannot be fast-forwarded automatically from `$UPSTREAM_REPOSITORY/$UPSTREAM_BRANCH`.
+
+          - Fork: `$GITHUB_REPOSITORY`
+          - Fork head: `$fork_sha`
+          - Upstream head: `$upstream_sha`
+          - Status: `$status`
+          - Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          No fork history was overwritten. Review and assimilate upstream changes explicitly.
+          EOF
+            existing=$(gh issue list --state open --limit 50 --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n 1 || true)
+            if [[ -n "$existing" ]]; then
+              gh issue comment "$existing" --body-file "$out/notification.md"
+            else
+              gh issue create --title "$title" --body-file "$out/notification.md"
+            fi
+          fi
+
+          {
+            echo "## Upstream synchronization"
+            echo
+            echo "- Upstream: `$UPSTREAM_REPOSITORY/$UPSTREAM_BRANCH`"
+            echo "- Fork: `$GITHUB_REPOSITORY/$FORK_BRANCH`"
+            echo "- Status: `$status`"
+            echo "- Fork head: `$fork_sha`"
+            echo "- Upstream head: `$upstream_sha`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload synchronization receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-sync-receipt
+          path: ${{ runner.temp }}/upstream-sync
