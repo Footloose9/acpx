@@ -1232,7 +1232,6 @@ for (const scenario of [
   });
 }
 
-
 for (const method of ["new", "load", "resume"] as const) {
   test(`AcpClient applies Claude setting isolation from opaque adapter identity on session/${method}`, async (t) => {
     pinClaudeUserSettingsOptOut(t);
