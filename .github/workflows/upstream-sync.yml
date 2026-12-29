@@ -70,32 +70,36 @@ jobs:
           if [[ "$status" == "diverged" || "$status" == "fast_forward_required" ]]; then
             title="Upstream synchronization required: $UPSTREAM_REPOSITORY"
             cat > "$out/notification.md" <<EOF
-          The fork's `$FORK_BRANCH` branch cannot be fast-forwarded automatically from `$UPSTREAM_REPOSITORY/$UPSTREAM_BRANCH`.
+          The fork's $FORK_BRANCH branch cannot be fast-forwarded automatically from $UPSTREAM_REPOSITORY/$UPSTREAM_BRANCH.
 
-          - Fork: `$GITHUB_REPOSITORY`
-          - Fork head: `$fork_sha`
-          - Upstream head: `$upstream_sha`
-          - Status: `$status`
+          - Fork: $GITHUB_REPOSITORY
+          - Fork head: $fork_sha
+          - Upstream head: $upstream_sha
+          - Status: $status
           - Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
 
           No fork history was overwritten. Review and assimilate upstream changes explicitly.
           EOF
             existing=$(gh issue list --state open --limit 50 --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n 1 || true)
             if [[ -n "$existing" ]]; then
-              gh issue comment "$existing" --body-file "$out/notification.md"
+              if ! gh issue comment "$existing" --body-file "$out/notification.md"; then
+                echo "Issue comment unavailable; notification retained in the receipt artifact." >&2
+              fi
             else
-              gh issue create --title "$title" --body-file "$out/notification.md"
+              if ! gh issue create --title "$title" --body-file "$out/notification.md"; then
+                echo "Issue creation unavailable; notification retained in the receipt artifact." >&2
+              fi
             fi
           fi
 
           {
             echo "## Upstream synchronization"
             echo
-            echo "- Upstream: `$UPSTREAM_REPOSITORY/$UPSTREAM_BRANCH`"
-            echo "- Fork: `$GITHUB_REPOSITORY/$FORK_BRANCH`"
-            echo "- Status: `$status`"
-            echo "- Fork head: `$fork_sha`"
-            echo "- Upstream head: `$upstream_sha`"
+            echo "- Upstream: $UPSTREAM_REPOSITORY/$UPSTREAM_BRANCH"
+            echo "- Fork: $GITHUB_REPOSITORY/$FORK_BRANCH"
+            echo "- Status: $status"
+            echo "- Fork head: $fork_sha"
+            echo "- Upstream head: $upstream_sha"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload synchronization receipt
