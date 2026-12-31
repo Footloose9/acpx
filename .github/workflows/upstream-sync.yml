@@ -4,17 +4,24 @@ run-name: Upstream sync ${{ github.event_name }} ${{ github.run_id }}
 on:
   schedule:
     - cron: "17 4 * * *"
+  pull_request:
+    paths:
+      - ".github/workflows/upstream-sync.yml"
+      - ".github/tests/test_public_integrity_upstream_sync.py"
   workflow_dispatch:
     inputs:
       observe_only:
         description: "Observe upstream state without creating a sync branch or PR"
         required: false
-        default: false
+        default: true
         type: boolean
 
+concurrency:
+  group: upstream-sync-${{ github.repository }}
+  cancel-in-progress: false
+
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 env:
   UPSTREAM_REPOSITORY: openclaw/acpx
@@ -22,11 +29,27 @@ env:
   FORK_BRANCH: main
 
 jobs:
-  synchronize:
+  regression:
+    if: github.event_name == 'pull_request' && github.repository_owner == 'Footloose9' && github.event.repository.visibility == 'public'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Exercise synchronization decisions without network or credentials
+        run: python3 .github/tests/test_public_integrity_upstream_sync.py
+
+  synchronize:
+    if: github.event_name != 'pull_request' && github.repository_owner == 'Footloose9' && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - name: Checkout fork
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           persist-credentials: true
@@ -50,17 +73,25 @@ jobs:
           status="up_to_date"
           sync_branch=""
 
+          is_ancestor() {
+            local rc=0
+            git merge-base --is-ancestor "$1" "$2" || rc=$?
+            if (( rc > 1 )); then
+              echo "Unable to verify upstream ancestry." >&2
+              exit "$rc"
+            fi
+            return "$rc"
+          }
+
           if [[ "$fork_sha" == "$upstream_sha" ]]; then
             status="up_to_date"
-          elif git merge-base --is-ancestor "$fork_sha" "$upstream_sha"; then
+          elif is_ancestor "$fork_sha" "$upstream_sha"; then
             if [[ "$OBSERVE_ONLY" == "true" ]]; then
               status="fast_forward_available"
-            elif git push origin "$upstream_sha:refs/heads/$FORK_BRANCH"; then
-              status="fast_forwarded"
             else
               status="fast_forward_required"
             fi
-          elif git merge-base --is-ancestor "$upstream_sha" "$fork_sha"; then
+          elif is_ancestor "$upstream_sha" "$fork_sha"; then
             status="fork_ahead"
           else
             status="diverged"
@@ -68,7 +99,9 @@ jobs:
 
           jq -n             --arg schema "public-integrity.upstream-sync.v1"             --arg fork "$GITHUB_REPOSITORY"             --arg upstream "$UPSTREAM_REPOSITORY"             --arg fork_branch "$FORK_BRANCH"             --arg upstream_branch "$UPSTREAM_BRANCH"             --arg fork_sha "$fork_sha"             --arg upstream_sha "$upstream_sha"             --arg status "$status"             --arg observe_only "$OBSERVE_ONLY"             --arg run_id "$GITHUB_RUN_ID"             '{schema:$schema,fork:$fork,upstream:$upstream,fork_branch:$fork_branch,upstream_branch:$upstream_branch,fork_sha:$fork_sha,upstream_sha:$upstream_sha,status:$status,observe_only:($observe_only=="true"),run_id:($run_id|tonumber)}'             > "$out/observation.json"
 
-          if [[ "$status" == "diverged" || "$status" == "fast_forward_required" ]]; then
+          # The receipt is retained if branch or PR publication fails. A failed
+          # job is not a successful reconciliation.
+          if [[ "$status" == "diverged" || "$status" == "fast_forward_required" || "$status" == "fast_forward_available" ]]; then
             cat > "$out/notification.md" <<EOF
           Upstream synchronization requires review.
 
@@ -80,21 +113,36 @@ jobs:
           Status: $status
           Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
 
-          No fork history was overwritten. Review the generated synchronization branch and pull request before merging.
+          No fork history was overwritten. Any generated synchronization pull request is a draft. Review the exact base and upstream revisions and require native checks before promotion.
           EOF
 
             if [[ "$OBSERVE_ONLY" != "true" ]]; then
               sync_branch="upstream-sync/$upstream_sha"
-              if ! git ls-remote --exit-code origin "refs/heads/$sync_branch" >/dev/null 2>&1; then
-                if ! git push origin "$upstream_sha:refs/heads/$sync_branch"; then
-                  echo "Unable to publish the synchronization branch; receipt artifact retained." >&2
-                fi
+              jq --arg sync_branch "$sync_branch" '. + {sync_branch:$sync_branch}' "$out/observation.json" > "$out/observation.tmp"
+              mv "$out/observation.tmp" "$out/observation.json"
+              # A snapshot branch records exactly one upstream revision. Never
+              # overwrite or advance an existing snapshot, including after a race.
+              remote_ref="$(git ls-remote origin "refs/heads/$sync_branch")"
+              if [[ -z "$remote_ref" ]]; then
+                gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$sync_branch" -f sha="$upstream_sha" --silent
+                remote_ref="$(git ls-remote origin "refs/heads/$sync_branch")"
               fi
-              existing=$(gh pr list --state open --base "$FORK_BRANCH" --head "$sync_branch" --json number --jq '.[0].number' | head -n 1 || true)
+              if [[ "$remote_ref" != "$(printf '%s\trefs/heads/%s' "$upstream_sha" "$sync_branch")" ]]; then
+                echo "Synchronization snapshot does not match the observed upstream revision." >&2
+                exit 1
+              fi
+              # Re-read the base before publication; stale comparisons must be
+              # observed again rather than reported as current.
+              current_base="$(git ls-remote origin "refs/heads/$FORK_BRANCH")"
+              if [[ "$current_base" != "$(printf '%s\trefs/heads/%s' "$fork_sha" "$FORK_BRANCH")" ]]; then
+                echo "Fork main advanced after observation; rerun synchronization." >&2
+                exit 1
+              fi
+              existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base "$FORK_BRANCH" --head "$sync_branch" --json number,headRefOid --jq '.[0] // empty')"
               if [[ -z "$existing" ]]; then
-                if ! gh pr create --title "Review upstream synchronization: $UPSTREAM_REPOSITORY" --body-file "$out/notification.md" --base "$FORK_BRANCH" --head "$sync_branch"; then
-                  echo "Unable to create the synchronization PR; receipt artifact retained." >&2
-                fi
+                gh pr create --repo "$GITHUB_REPOSITORY" --draft --title "Review upstream synchronization: $UPSTREAM_REPOSITORY" --body-file "$out/notification.md" --base "$FORK_BRANCH" --head "$sync_branch"
+              else
+                test "$(jq -r '.headRefOid' <<<"$existing")" = "$upstream_sha"
               fi
             fi
           fi
@@ -117,7 +165,7 @@ jobs:
 
       - name: Upload synchronization receipt
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: upstream-sync-receipt
           path: ${{ runner.temp }}/upstream-sync
