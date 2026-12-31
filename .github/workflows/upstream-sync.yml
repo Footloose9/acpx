@@ -4,6 +4,10 @@ run-name: Upstream sync ${{ github.event_name }} ${{ github.run_id }}
 on:
   schedule:
     - cron: "17 4 * * *"
+  pull_request:
+    paths:
+      - '.github/workflows/upstream-sync.yml'
+      - '.github/tests/test_public_integrity_upstream_sync.py'
   workflow_dispatch:
     inputs:
       observe_only:
@@ -17,8 +21,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 env:
   UPSTREAM_REPOSITORY: openclaw/acpx
@@ -26,9 +29,24 @@ env:
   FORK_BRANCH: main
 
 jobs:
-  synchronize:
-    if: github.repository_owner == 'Footloose9' && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/main'
+  regression:
+    if: github.event_name == 'pull_request' && github.repository_owner == 'Footloose9' && github.event.repository.visibility == 'public'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Exercise synchronization decisions without network or credentials
+        run: python3 .github/tests/test_public_integrity_upstream_sync.py
+
+  synchronize:
+    if: github.event_name != 'pull_request' && github.repository_owner == 'Footloose9' && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - name: Checkout fork
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -55,15 +73,25 @@ jobs:
           status="up_to_date"
           sync_branch=""
 
+          is_ancestor() {
+            local rc=0
+            git merge-base --is-ancestor "$1" "$2" || rc=$?
+            if (( rc > 1 )); then
+              echo "Unable to verify upstream ancestry." >&2
+              exit "$rc"
+            fi
+            return "$rc"
+          }
+
           if [[ "$fork_sha" == "$upstream_sha" ]]; then
             status="up_to_date"
-          elif git merge-base --is-ancestor "$fork_sha" "$upstream_sha"; then
+          elif is_ancestor "$fork_sha" "$upstream_sha"; then
             if [[ "$OBSERVE_ONLY" == "true" ]]; then
               status="fast_forward_available"
             else
               status="fast_forward_required"
             fi
-          elif git merge-base --is-ancestor "$upstream_sha" "$fork_sha"; then
+          elif is_ancestor "$upstream_sha" "$fork_sha"; then
             status="fork_ahead"
           else
             status="diverged"
