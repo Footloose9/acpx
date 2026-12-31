@@ -15,7 +15,7 @@ jobs:
   reconcile:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
           persist-credentials: true
@@ -78,7 +78,7 @@ jobs:
           test -z "$(git ls-files -u)"
           git commit -m "Merge pinned upstream ACPX with fork changelog reconciliation"
           git push origin HEAD:refs/heads/integration/upstream-20261225
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: upstream-assimilation
